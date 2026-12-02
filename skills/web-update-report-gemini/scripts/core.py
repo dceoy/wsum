@@ -17,9 +17,9 @@ network egress, stateless, time-bounded):
   NOT ported. State lives in Google Sheets / Drive; every invocation
   is one pure computation over stdin JSON.
 
-``pypdf`` is assumed to be preinstalled in the execution environment
-(the core's only third-party dependency); PDF normalization fails
-with the core's own error when it is missing.
+``pypdf>=6.21.1,<8`` is the only third-party dependency (requires a custom
+runtime, as managed Gemini sandboxes omit it); PDF byte normalization fails
+with a ``MonitorError`` when it is missing or older.
 
 Interface: one subcommand per invocation, JSON in on stdin, JSON out
 on stdout.
