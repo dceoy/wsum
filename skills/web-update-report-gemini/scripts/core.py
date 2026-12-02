@@ -54,7 +54,7 @@ import sys
 import threading
 import xml.etree.ElementTree as ET  # ruff: ignore[suspicious-xml-etree-import]
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from difflib import unified_diff
 from email.message import Message
@@ -68,19 +68,15 @@ if TYPE_CHECKING:
 VERSION = "0.3.1-hybrid.2"
 
 # Hybrid transport guard for CLI payloads (not a core algorithm limit):
-# one normalize/compare input may carry at most this many characters.
-MAX_PAYLOAD_CHARS = 2_000_000
+# one normalize/compare/extract-pdf-text input may carry at most this many
+# characters so payloads stay within LLM tool-call output budgets.
+MAX_PAYLOAD_CHARS = 100_000
 MAX_CSV_BYTES = 1024 * 1024
 
 _DEFAULT_MAX_BYTES = 10 * 1024 * 1024
 _DEFAULT_MAX_DIFF_LINES = 200
 _DEFAULT_MAX_DIFF_BYTES = 65_536
 _DEFAULT_MAX_DIFF_COMPLEXITY = 4_000_000
-_DEFAULT_TIMEOUT = 30.0
-_DEFAULT_MAX_REDIRECTS = 10
-_VERSION = "0.1.0"
-_USER_AGENT = f"wsum/{_VERSION}"
-_MAX_NAVIGATION_LINKS_FILE_BYTES = 512 * 1024
 _MAX_NAVIGATION_LINKS = 500
 _NAVIGATION_LINK_MARKER_RE = re.compile(
     r"^\[(?:a|area):href:sha256:([a-f0-9]{64})\]$", re.MULTILINE
@@ -91,12 +87,10 @@ _DEFAULT_MAX_PDF_PAGES = 1_000
 _DEFAULT_MAX_PDF_OBJECTS = 10_000
 _DEFAULT_MAX_PDF_ANNOTATIONS = 500
 _DEFAULT_MAX_PDF_FONTS = 500
-_DEFAULT_MAX_SNAPSHOT_BYTES = 40 * 1024 * 1024
 _DEFAULT_MAX_XML_CHARS = 10 * 1024 * 1024
 _DEFAULT_MAX_XML_DEPTH = 200
 _DEFAULT_MAX_XML_BASE_URL_CHARS = 4_096
 _DEFAULT_MAX_XML_BASE_STACK_BYTES = 1_000_000
-_RESOLVER_WORKERS = 4
 _SKIP_TAGS = {"script", "style", "noscript", "template"}
 _HTML_DESTINATION_ATTRS = {
     "a": ("href",),
@@ -242,16 +236,6 @@ _PDF_LIMIT_LOCK = threading.Lock()
 
 class MonitorError(RuntimeError):
     """Expected input, network, or normalization failure."""
-
-
-class HTTPStatusError(MonitorError):
-    """HTTP response rejected because its status is not successful."""
-
-    def __init__(self, status: int, *, source_url: str = "") -> None:
-        """Create an error for one rejected HTTP status."""
-        self.status = status
-        self.source_url = source_url
-        super().__init__(f"fetch failed: HTTP {status}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1046,17 +1030,31 @@ def _pypdf_output_limits(limit: int) -> Generator[Callable[[int], None], None, N
         A setter for reducing the remaining output budget during extraction.
     """
     try:
+        import pypdf  # ruff: ignore[import-outside-top-level]
+    except ImportError as exc:
+        raise MonitorError("PDF normalization requires pypdf") from exc
+    del pypdf
+    try:
         from pypdf import (  # ruff: ignore[import-outside-top-level]
             apply_configuration,
             filters,
             overwrite_configuration,
         )
     except ImportError as exc:
-        raise MonitorError("PDF normalization requires pypdf") from exc
-    with (
-        _PDF_LIMIT_LOCK,
-        apply_configuration(**dict.fromkeys(_PYPDF_LIMIT_NAMES, limit)),
-    ):
+        raise MonitorError(
+            "PDF normalization requires pypdf>=6.21.1,<8 "
+            "(installed pypdf lacks required configuration API)"
+        ) from exc
+    with _PDF_LIMIT_LOCK, ExitStack() as stack:
+        try:
+            stack.enter_context(
+                apply_configuration(**dict.fromkeys(_PYPDF_LIMIT_NAMES, limit))
+            )
+        except TypeError as exc:
+            raise MonitorError(
+                "PDF normalization requires pypdf>=6.21.1,<8 "
+                "(installed pypdf lacks required limit options)"
+            ) from exc
 
         def set_limit(value: int) -> None:
             overwrite_configuration(**dict.fromkeys(_PYPDF_LIMIT_NAMES, value))
@@ -1320,9 +1318,17 @@ def _normalize_pdf_content(
     body: bytes, *, max_decompressed_bytes: int, max_extracted_chars: int
 ) -> str:
     try:
-        from pypdf import PdfReader  # ruff: ignore[import-outside-top-level]
+        import pypdf  # ruff: ignore[import-outside-top-level]
     except ImportError as exc:
         raise MonitorError("PDF normalization requires pypdf") from exc
+    del pypdf
+    try:
+        from pypdf import PdfReader  # ruff: ignore[import-outside-top-level]
+    except ImportError as exc:
+        raise MonitorError(
+            "PDF normalization requires pypdf>=6.21.1,<8 "
+            "(installed pypdf lacks PdfReader)"
+        ) from exc
 
     with _pypdf_output_limits(max_decompressed_bytes) as set_limit:
         reader = PdfReader(io.BytesIO(body), strict=True)
@@ -1579,8 +1585,16 @@ _MANAGED_FIELDS = (
     "last_material_at",
     "last_report_url",
     "last_status",
+    "pending_snapshot_id",
 )
-_ALLOWED_FIELDS = frozenset(_CONFIG_FIELDS + _MANAGED_FIELDS)
+_SHEET_HEADER = _CONFIG_FIELDS + _MANAGED_FIELDS
+_GROUP_STATE_FIELDS = (
+    "last_hash",
+    "last_snapshot_id",
+    "last_status",
+    "pending_snapshot_id",
+)
+_ALLOWED_FIELDS = frozenset(_SHEET_HEADER)
 _INTEREST_TEXT_FIELDS = {"name", "publisher", "category", "keywords"}
 _DITTO_TOKENS = {'"', "〃", "同上", "同左"}
 _TARGET_ID_PART_RE = re.compile(r"[^a-z0-9]+")
@@ -1624,6 +1638,8 @@ def _parse_enabled(value: str, row_number: int) -> bool:
 
 
 def _cell_text(value: object) -> str:
+    if value is None:
+        return ""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, float) and value.is_integer():
@@ -1664,7 +1680,12 @@ def _normalize_target_row(
             raise WsumError(
                 f"row {row_number}: priority must be a positive ASCII decimal integer"
             )
-        priority = int(priority_text)
+        try:
+            priority = int(priority_text)
+        except ValueError as exc:
+            raise WsumError(
+                f"row {row_number}: priority exceeds maximum integer length"
+            ) from exc
         if priority <= 0:
             raise WsumError(
                 f"row {row_number}: priority must be a positive ASCII decimal integer"
@@ -1705,13 +1726,45 @@ def _group_target_interests(
     return targets
 
 
-def validate_payload(payload: dict[str, object]) -> dict[str, object]:
+def _row_managed_state(header: list[str], raw_row: list[object]) -> dict[str, str]:
+    values = {
+        key: _cell_text(value).strip()
+        for key, value in zip(header, raw_row, strict=False)
+    }
+    return {field: values.get(field, "") for field in _MANAGED_FIELDS}
+
+
+def _check_group_state_consistency(
+    targets: list[dict[str, object]],
+    states_by_url: dict[str, list[dict[str, str]]],
+) -> None:
+    for target in targets:
+        url = str(target["url"])
+        target_id = str(target["target_id"])
+        group_states = states_by_url[url]
+        first = group_states[0]
+        for other in group_states[1:]:
+            for field in _GROUP_STATE_FIELDS:
+                if other[field] != first[field]:
+                    raise WsumError(f"group {target_id}: rows disagree on {field}")
+        target["state"] = first
+
+
+def _extract_validate_rows(
+    payload: dict[str, object],
+) -> tuple[list[list[object]], bool]:
     rows_value = payload.get("rows")
     csv_value = payload.get("csv")
+    is_sheet_rows = rows_value is not None
     if rows_value is None and isinstance(csv_value, str):
         if len(csv_value.encode("utf-8")) > MAX_CSV_BYTES:
             raise WsumError("targets CSV exceeds the 1 MiB limit")
-        rows_value = list(csv.reader(io.StringIO(csv_value), strict=True))
+        csv_text = csv_value.removeprefix("\ufeff")
+        previous_limit = csv.field_size_limit(MAX_CSV_BYTES)
+        try:
+            rows_value = list(csv.reader(io.StringIO(csv_text), strict=True))
+        finally:
+            csv.field_size_limit(previous_limit)
     if not isinstance(rows_value, list):
         raise WsumError("input must provide rows (array of arrays) or csv (text)")
     rows: list[list[object]] = []
@@ -1721,7 +1774,17 @@ def validate_payload(payload: dict[str, object]) -> dict[str, object]:
         rows.append(cast("list[object]", r))
     if not rows:
         raise WsumError("targets CSV contains no header row")
-    header = [_cell_text(v).strip() for v in rows[0]]
+    return rows, is_sheet_rows
+
+
+def _validate_header(raw_header: list[object], *, is_sheet_rows: bool) -> list[str]:
+    header = [_cell_text(v).strip() for v in raw_header]
+    if is_sheet_rows:
+        if tuple(header) != _SHEET_HEADER:
+            raise WsumError(
+                "targets Sheet header must be exactly: " + ",".join(_SHEET_HEADER)
+            )
+        return header
     if len(header) != len(set(header)):
         raise WsumError("targets CSV must have a unique header row")
     fields = set(header)
@@ -1729,14 +1792,28 @@ def validate_payload(payload: dict[str, object]) -> dict[str, object]:
         raise WsumError("targets CSV requires name and url columns")
     if fields - _ALLOWED_FIELDS:
         raise WsumError("targets CSV contains unsupported columns")
+    return header
+
+
+def validate_payload(payload: dict[str, object]) -> dict[str, object]:
+    rows, is_sheet_rows = _extract_validate_rows(payload)
+    header = _validate_header(rows[0], is_sheet_rows=is_sheet_rows)
     normalized: list[tuple[str, dict[str, object]]] = []
+    states_by_url: dict[str, list[dict[str, str]]] = {}
     for row_number, raw_row in enumerate(rows[1:], start=2):
         row = _normalize_target_row(header, raw_row, row_number)
         if row is not None:
             normalized.append(row)
+            if is_sheet_rows:
+                states_by_url.setdefault(row[0], []).append(
+                    _row_managed_state(header, raw_row)
+                )
     if not normalized:
         raise WsumError("targets CSV contains no targets")
-    return {"ok": True, "errors": [], "targets": _group_target_interests(normalized)}
+    targets = _group_target_interests(normalized)
+    if is_sheet_rows:
+        _check_group_state_consistency(targets, states_by_url)
+    return {"ok": True, "errors": [], "targets": targets}
 
 
 def _links_output(links: LinkCollection) -> dict[str, object]:
@@ -1744,6 +1821,38 @@ def _links_output(links: LinkCollection) -> dict[str, object]:
         "links": sorted(links.values()),
         "links_omitted": links.overflow_count + len(links.omitted_hashes),
     }
+
+
+def _normalize_text_input(
+    text: str, *, content_type: str, source_url: str, links: LinkCollection
+) -> tuple[str, bool]:
+    if len(text) > MAX_PAYLOAD_CHARS:
+        raise WsumError(f"text exceeds the {MAX_PAYLOAD_CHARS} character limit")
+    parsed_type, _ = _parse_content_type(content_type or "text/plain")
+    compare_navigation_markers = parsed_type in _HTML_CONTENT_TYPES
+    if parsed_type in _XML_CONTENT_TYPES:
+        normalized = _normalize_feed(
+            text,
+            max_chars=_DEFAULT_MAX_XML_CHARS,
+            preserve_structure=parsed_type in _FEED_CONTENT_TYPES,
+            base_url=source_url,
+            links=links,
+        )
+    elif parsed_type in _HTML_CONTENT_TYPES:
+        parser = _TextExtractor(source_url)
+        parser.feed(text)
+        parser.close()
+        normalized = _normalize_whitespace("".join(parser.parts))
+        _merge_link_collection(links, parser.links)
+    elif parsed_type == "application/pdf":
+        raise MonitorError(
+            "PDF input requires body_base64 so the pypdf pipeline "
+            "can run; prompt-extracted PDF text must be passed as "
+            "text/plain instead"
+        )
+    else:
+        normalized = _normalize_whitespace(text)
+    return normalized, compare_navigation_markers
 
 
 def normalize_payload(payload: dict[str, object]) -> dict[str, object]:
@@ -1754,6 +1863,10 @@ def normalize_payload(payload: dict[str, object]) -> dict[str, object]:
     body_b64 = payload.get("body_base64")
     text_value = payload.get("text")
     if isinstance(body_b64, str):
+        if len(body_b64) > MAX_PAYLOAD_CHARS:
+            raise WsumError(
+                f"body_base64 exceeds the {MAX_PAYLOAD_CHARS} character limit"
+            )
         try:
             body = base64.b64decode(body_b64, validate=True)
         except (ValueError, binascii.Error) as exc:
@@ -1767,45 +1880,30 @@ def normalize_payload(payload: dict[str, object]) -> dict[str, object]:
             content_type=parsed_type,
             charset=charset if isinstance(charset, str) else header_charset,
         )
+        compare_navigation_markers = (
+            _normalization_content_type(document) in _HTML_CONTENT_TYPES
+        )
         normalized = normalize_document(document, links=links)
     elif isinstance(text_value, str):
         # Prompt-based fetch supplied already-decoded text: run the same
         # post-decode stages of normalize_document on it.
-        text = text_value
-        if len(text) > MAX_PAYLOAD_CHARS:
-            raise WsumError(f"text exceeds the {MAX_PAYLOAD_CHARS} character limit")
-        parsed_type, _ = _parse_content_type(content_type or "text/plain")
-        if parsed_type in _XML_CONTENT_TYPES:
-            normalized = _normalize_feed(
-                text,
-                max_chars=_DEFAULT_MAX_XML_CHARS,
-                preserve_structure=parsed_type in _FEED_CONTENT_TYPES,
-                base_url=source_url,
-                links=links,
-            )
-        elif parsed_type in _HTML_CONTENT_TYPES:
-            parser = _TextExtractor(source_url)
-            parser.feed(text)
-            parser.close()
-            normalized = _normalize_whitespace("".join(parser.parts))
-            _merge_link_collection(links, parser.links)
-        elif parsed_type == "application/pdf":
-            raise MonitorError(
-                "PDF input requires body_base64 so the pypdf pipeline "
-                "can run; prompt-extracted PDF text must be passed as "
-                "text/plain instead"
-            )
-        else:
-            normalized = _normalize_whitespace(text)
+        normalized, compare_navigation_markers = _normalize_text_input(
+            text_value,
+            content_type=content_type,
+            source_url=source_url,
+            links=links,
+        )
     else:
         raise WsumError("normalize requires body_base64 or text")
     if payload.get("navigation_links") is not None:
         navigation_links = _validate_navigation_links(payload["navigation_links"])
         normalized = _include_navigation_links(normalized, links, navigation_links)
+        compare_navigation_markers = True
     return {
         "normalized": normalized,
         "sha256": _sha256(normalized),
         "chars": len(normalized),
+        "compare_navigation_markers": compare_navigation_markers,
         **_links_output(links),
     }
 
@@ -1843,10 +1941,14 @@ def extract_pdf_payload(payload: dict[str, object]) -> dict[str, object]:
     encoded = payload.get("pdf_base64")
     if not isinstance(encoded, str):
         raise WsumError("extract-pdf-text requires pdf_base64 (string)")
+    if len(encoded) > MAX_PAYLOAD_CHARS:
+        raise WsumError(f"pdf_base64 exceeds the {MAX_PAYLOAD_CHARS} character limit")
     try:
         body = base64.b64decode(encoded, validate=True)
     except (ValueError, binascii.Error) as exc:
         raise WsumError("pdf_base64 is not valid Base64") from exc
+    if len(body) > _DEFAULT_MAX_BYTES:
+        raise MonitorError("document exceeds the size limit")
     document = Document(
         body=body,
         source_url=str(payload.get("source_url", "")),

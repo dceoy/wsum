@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
 import runpy
 import sys
+import types
 import zlib
 from typing import Any
 
@@ -921,6 +923,43 @@ def test_pdf_missing_pypdf(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.fail("unreachable")
 
 
+def test_pdf_incompatible_pypdf_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    empty_mod = types.ModuleType("pypdf")
+    monkeypatch.setitem(sys.modules, "pypdf", empty_mod)
+    with pytest.raises(MonitorError, match=r"pypdf>=6\.21\.1,<8.*PdfReader"):
+        core._normalize_pdf_content(
+            b"x", max_decompressed_bytes=1, max_extracted_chars=1
+        )
+    with (
+        pytest.raises(MonitorError, match=r"pypdf>=6\.21\.1,<8.*configuration API"),
+        core._pypdf_output_limits(1),
+    ):
+        pytest.fail("unreachable")
+
+    old_mod = types.ModuleType("pypdf")
+
+    @contextlib.contextmanager
+    def old_apply_configuration(*, maximum_declared_stream_length: int) -> Any:
+        yield maximum_declared_stream_length
+
+    def old_decompress(data: bytes) -> bytes:
+        return data
+
+    def old_overwrite(**_kwargs: object) -> None:
+        pass
+
+    old_filters = types.SimpleNamespace(decompress=old_decompress)
+    old_mod.apply_configuration = old_apply_configuration  # type: ignore[attr-defined]
+    old_mod.overwrite_configuration = old_overwrite  # type: ignore[attr-defined]
+    old_mod.filters = old_filters  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pypdf", old_mod)
+    with (
+        pytest.raises(MonitorError, match=r"pypdf>=6\.21\.1,<8.*limit options"),
+        core._pypdf_output_limits(1),
+    ):
+        pytest.fail("unreachable")
+
+
 def test_pypdf_output_limits_guard_flate_recovery() -> None:
     original = filters.decompress
     with core._pypdf_output_limits(4) as set_limit:
@@ -1450,6 +1489,7 @@ def test_parse_enabled_rejects() -> None:
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
+        (None, ""),
         (True, "true"),
         (False, "false"),
         (3.0, "3"),
@@ -1462,7 +1502,7 @@ def test_cell_text(value: object, expected: str) -> None:
     assert core._cell_text(value) == expected
 
 
-@pytest.mark.parametrize("value", [None, ["x"], {"a": 1}])
+@pytest.mark.parametrize("value", [["x"], {"a": 1}])
 def test_cell_text_rejects_non_scalars(value: object) -> None:
     with pytest.raises(WsumError, match="cells must be scalar values"):
         core._cell_text(value)
@@ -1516,6 +1556,10 @@ def test_normalize_target_row_blank_row_is_skipped() -> None:
         (["n", "https://e.com/", "", "", "", "abc"], "row 3: priority must be"),
         (["n", "https://e.com/", "", "", "", "-1"], "row 3: priority must be"),
         (["n", "https://e.com/", "", "", "", "0"], "row 3: priority must be"),
+        (
+            ["n", "https://e.com/", "", "", "", "9" * 5000],
+            "row 3: priority exceeds maximum integer length",
+        ),
         (["n", "https://e.com/", "", "", "", "", "maybe"], "row 3: enabled must be"),
     ],
 )
@@ -1576,10 +1620,11 @@ def test_group_target_interests_duplicate_target_id(
 # --- validate payload ------------------------------------------------------
 
 _CSV = "name,url,enabled\nOne,https://one.example/,true\n,,\nTwo,https://two.example/,false\n"
+_SHEET_HEADER: list[object] = list(core._SHEET_HEADER)
 
 
 def test_validate_payload_from_csv_text() -> None:
-    result = core.validate_payload({"csv": _CSV})
+    result = core.validate_payload({"csv": "\ufeff" + _CSV})
     assert result["ok"] is True
     assert result["errors"] == []
     targets: Any = result["targets"]
@@ -1591,10 +1636,91 @@ def test_validate_payload_from_csv_text() -> None:
 
 
 def test_validate_payload_from_rows_prefers_rows_over_csv() -> None:
-    rows = [["name", "url"], ["Row", "https://row.example/"]]
+    rows: list[list[object]] = [
+        _SHEET_HEADER,
+        [
+            "Row",
+            "https://row.example/",
+            None,
+            None,
+            "ai",
+            1,
+            True,
+            "2026-01-01T00:00:00Z",
+            "abc123",
+            "file-1",
+            "summary",
+            "",
+            "",
+            "baseline",
+            "",
+        ],
+        [
+            "Row 2",
+            "https://row.example/",
+            None,
+            None,
+            "pricing",
+            None,
+            True,
+            "2026-01-01T00:00:00Z",
+            "abc123",
+            "file-1",
+            "summary",
+            "",
+            "",
+            "baseline",
+            "",
+        ],
+    ]
     result = core.validate_payload({"rows": rows, "csv": _CSV})
     targets: Any = result["targets"]
     assert [t["name"] for t in targets] == ["Row"]
+    assert targets[0]["state"]["last_hash"] == "abc123"
+    assert targets[0]["state"]["last_snapshot_id"] == "file-1"
+    assert targets[0]["state"]["pending_snapshot_id"] == ""
+
+
+def test_validate_payload_rows_rejects_state_disagreement() -> None:
+    rows: list[list[object]] = [
+        _SHEET_HEADER,
+        [
+            "A",
+            "https://row.example/",
+            "",
+            "",
+            "",
+            "",
+            "true",
+            "",
+            "hash1",
+            "id1",
+            "",
+            "",
+            "",
+            "baseline",
+            "",
+        ],
+        [
+            "B",
+            "https://row.example/",
+            "",
+            "",
+            "",
+            "",
+            "true",
+            "",
+            "hash2",
+            "id1",
+            "",
+            "",
+            "",
+            "baseline",
+            "",
+        ],
+    ]
+    with pytest.raises(WsumError, match="rows disagree on last_hash"):
+        core.validate_payload({"rows": rows})
 
 
 def test_validate_payload_csv_too_large() -> None:
@@ -1609,14 +1735,15 @@ def test_validate_payload_csv_too_large() -> None:
         ({}, "must provide rows"),
         ({"csv": 5}, "must provide rows"),
         ({"rows": "nope"}, "must provide rows"),
-        ({"rows": [["name", "url"], "bad"]}, "must provide rows"),
+        ({"rows": [_SHEET_HEADER, "bad"]}, "must provide rows"),
         ({"rows": []}, "no header row"),
-        ({"rows": [["name", "name", "url"]]}, "unique header"),
-        ({"rows": [["name"]]}, "requires name and url"),
-        ({"rows": [["name", "url", "bogus"]]}, "unsupported columns"),
-        ({"rows": [["name", "url"], ["", ""]]}, "contains no targets"),
-        ({"rows": [["name", "url"]]}, "contains no targets"),
-        ({"rows": [["name", "url"], ["n", "ftp://x/"]]}, "row 2: url must"),
+        ({"rows": [["name", "url"]]}, "targets Sheet header must be exactly"),
+        ({"csv": "name,name,url\n"}, "unique header"),
+        ({"csv": "name\nfoo\n"}, "requires name and url"),
+        ({"csv": "name,url,bogus\n"}, "unsupported columns"),
+        ({"rows": [_SHEET_HEADER, ["", ""]]}, "contains no targets"),
+        ({"rows": [_SHEET_HEADER]}, "contains no targets"),
+        ({"rows": [_SHEET_HEADER, ["n", "ftp://x/"]]}, "row 2: url must"),
     ],
 )
 def test_validate_payload_rejects(payload: dict[str, object], message: str) -> None:
@@ -1655,8 +1782,17 @@ def test_normalize_payload_base64_html_collects_links() -> None:
     assert "Hello world" in normalized
     assert result["sha256"] == hashlib.sha256(normalized.encode()).hexdigest()
     assert result["chars"] == len(normalized)
+    assert result["compare_navigation_markers"] is True
     assert result["links"] == ["https://example.com/next"]
     assert result["links_omitted"] == 0
+
+
+def test_normalize_payload_rejects_oversized_base64() -> None:
+    with pytest.raises(
+        WsumError,
+        match=f"body_base64 exceeds the {core.MAX_PAYLOAD_CHARS} character limit",
+    ):
+        core.normalize_payload({"body_base64": "A" * (core.MAX_PAYLOAD_CHARS + 1)})
 
 
 def test_normalize_payload_explicit_charset_overrides_header() -> None:
@@ -1689,12 +1825,14 @@ def test_normalize_payload_text_html_and_links() -> None:
         "source_url": "https://example.com/dir/",
     })
     assert "Hi there" in str(result["normalized"])
+    assert result["compare_navigation_markers"] is True
     assert result["links"] == ["https://example.com/dir/page"]
 
 
 def test_normalize_payload_text_defaults_to_plain_whitespace_normalization() -> None:
     result = core.normalize_payload({"text": "a   b\n\n\n c  "})
     assert result["normalized"] == core._normalize_whitespace("a   b\n\n\n c  ")
+    assert result["compare_navigation_markers"] is False
     assert result["links"] == []
 
 
@@ -1718,7 +1856,10 @@ def test_normalize_payload_text_pdf_requires_body_base64() -> None:
 
 
 def test_normalize_payload_text_too_long() -> None:
-    with pytest.raises(WsumError, match="text exceeds the 2000000 character limit"):
+    with pytest.raises(
+        WsumError,
+        match=f"text exceeds the {core.MAX_PAYLOAD_CHARS} character limit",
+    ):
         core.normalize_payload({"text": "x" * (core.MAX_PAYLOAD_CHARS + 1)})
 
 
@@ -1732,6 +1873,7 @@ def test_normalize_payload_navigation_links_append_markers() -> None:
     result = core.normalize_payload({"text": "Body", "navigation_links": [url]})
     digest = hashlib.sha256(url.encode()).hexdigest()
     assert str(result["normalized"]).endswith(f"[a:href:sha256:{digest}]\n")
+    assert result["compare_navigation_markers"] is True
     assert result["links"] == [url]
 
 
@@ -1805,12 +1947,24 @@ def test_compare_payload_rejects(payload: dict[str, object], message: str) -> No
     [
         ({}, "requires pdf_base64"),
         ({"pdf_base64": 5}, "requires pdf_base64"),
+        (
+            {"pdf_base64": "A" * (core.MAX_PAYLOAD_CHARS + 1)},
+            f"pdf_base64 exceeds the {core.MAX_PAYLOAD_CHARS} character limit",
+        ),
         ({"pdf_base64": _B64_BAD}, "pdf_base64 is not valid Base64"),
     ],
 )
 def test_extract_pdf_payload_rejects(payload: dict[str, object], message: str) -> None:
     with pytest.raises(WsumError, match=message):
         core.extract_pdf_payload(payload)
+
+
+def test_extract_pdf_payload_rejects_oversized_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(core, "_DEFAULT_MAX_BYTES", 4)
+    with pytest.raises(MonitorError, match="document exceeds the size limit"):
+        core.extract_pdf_payload({"pdf_base64": _b64(b"12345")})
 
 
 # --- CLI -------------------------------------------------------------------
@@ -1926,15 +2080,6 @@ def test_module_entrypoint_runs_main(
 
 
 # --- remaining branches ----------------------------------------------------
-
-
-def test_http_status_error_carries_status_and_source() -> None:
-    error = core.HTTPStatusError(503, source_url="https://example.com/x")
-    assert isinstance(error, MonitorError)
-    assert error.status == 503
-    assert error.source_url == "https://example.com/x"
-    assert str(error) == "fetch failed: HTTP 503"
-    assert core.HTTPStatusError(404).source_url == ""
 
 
 def _nest_percent(value: str, levels: int) -> str:

@@ -4,12 +4,12 @@ Local-first Agent Skills for monitoring public web pages, PDFs, and feeds, resea
 
 ## Choose an entrypoint
 
-| Goal                                                       | Invoke                                                                 | Required skills |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------- | --------------- |
-| Monitor targets with the core API                          | [`web-update-monitor`](skills/web-update-monitor/SKILL.md)             | Monitor         |
-| Create reports in a local workspace                        | [`web-update-report`](skills/web-update-report/SKILL.md)               | Report, monitor |
-| Restore state and deliver reports via Google Drive         | [`web-update-report-gws`](skills/web-update-report-gws/SKILL.md)       | All three       |
-| Monitor and report entirely in Gemini and Google Workspace | [`web-update-report-gemini`](skills/web-update-report-gemini/SKILL.md) | Standalone      |
+| Goal                                                         | Invoke                                                                 | Required skills |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------- | --------------- |
+| Monitor targets with the core API                            | [`web-update-monitor`](skills/web-update-monitor/SKILL.md)             | Monitor         |
+| Create reports in a local workspace                          | [`web-update-report`](skills/web-update-report/SKILL.md)               | Report, monitor |
+| Restore state and deliver reports via Google Drive           | [`web-update-report-gws`](skills/web-update-report-gws/SKILL.md)       | All three       |
+| Monitor and report in Gemini Enterprise and Google Workspace | [`web-update-report-gemini`](skills/web-update-report-gemini/SKILL.md) | Standalone      |
 
 `web-update-report` includes research and drafting for material changes. Install each required skill separately from the [packaging workflow](https://github.com/dceoy/wsum/actions/workflows/agent-skills-package.yml?query=branch%3Amain), or use this checkout's `.agents/skills/` discovery links (`.claude/skills/` points to them). Invoke only the chosen entrypoint.
 
@@ -58,6 +58,10 @@ Output: <EXISTING_DEDICATED_DRIVE_FOLDER>
 The wrapper restores small JSON checkpoints and content-addressed page objects, validates the current target table, invokes the local workflow, checkpoints core operations, and delivers **completed** Markdown reports through Drive. Unchanged large objects are reused across checkpoints, and only new objects are chunked for textContent transport. Optional context is one explicit Google Doc/Drive Markdown `Context source:`; inline context and local Markdown paths are **not** supported by this wrapper.
 
 See the [GWS Skill](skills/web-update-report-gws/SKILL.md) and [Claude Code Routines runbook](docs/claude-code-routines.md) for folder binding, JSON state/Drive textContent transport, exact-byte verification, recovery, and limits. Legacy `wsum-text-1` folders require external migration or a fresh workspace. **Live Cowork/Routines connector round trips remain unverified**; offline connector tests are not an operational guarantee.
+
+### Gemini Enterprise reporting (standalone, optional)
+
+[`web-update-report-gemini`](skills/web-update-report-gemini/SKILL.md) runs inside **Gemini Enterprise** with Python/Bash skill script execution, admin-enabled Google Workspace connector write actions (Sheets `Update cell values`, Drive `Create file`, and optionally `Trash file`), and a pre-created `<Output>/snapshots` Drive subfolder. **Consumer Gemini app (`gemini.google.com`) is not supported**: uploaded skill files are static reference context without a `scripts/` CLI runner, and its Workspace connected apps cannot update existing Sheet cells or create Drive `.txt` files and targeted-folder Docs. Managed Gemini sandboxes also omit `pypdf>=6.21.1,<8`, so PDF targets use the `text/plain` fallback unless a custom runtime is provided.
 
 ## How it works
 
@@ -124,6 +128,6 @@ uv sync
 uv run pytest
 ```
 
-[CI](.github/workflows/ci.yml) runs tests, linting, security checks, and validation of all three canonical Agent Skills with [`skills-ref`](https://github.com/agentskills/agentskills/tree/main/skills-ref).
+[CI](.github/workflows/ci.yml) runs tests, linting, security checks, and validation of all four canonical Agent Skills with [`skills-ref`](https://github.com/agentskills/agentskills/tree/main/skills-ref).
 
 Keep operational targets CSVs, downloaded content, `output/`, `internal/`, and credentials out of Git. Browser-rendered sources require separately controlled public-network egress; static-fetch failures must not silently trigger a browser.
