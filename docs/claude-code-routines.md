@@ -167,13 +167,13 @@ a CONNECT tunnel with end-to-end TLS (SNI and certificate hostname
 verification against the default CA store; a proxy CA supplied via
 `SSL_CERT_FILE` is honored). `http://` targets use an absolute-URI request.
 
-| Check | Direct mode | Proxy mode |
-| --- | --- | --- |
-| Scheme, port, URL credentials, sensitive query names | client | client |
-| Per-hop redirect validation, redirect limit | client | client |
-| 10 MiB size cap, connect/read/total deadlines, content handling | client | client |
-| Public-address check for IP-literal hosts | client | client |
-| DNS resolution and public-IP enforcement for hostnames | client (pinned IP) | **delegated to the proxy** |
+| Check                                                           | Direct mode        | Proxy mode                 |
+| --------------------------------------------------------------- | ------------------ | -------------------------- |
+| Scheme, port, URL credentials, sensitive query names            | client             | client                     |
+| Per-hop redirect validation, redirect limit                     | client             | client                     |
+| 10 MiB size cap, connect/read/total deadlines, content handling | client             | client                     |
+| Public-address check for IP-literal hosts                       | client             | client                     |
+| DNS resolution and public-IP enforcement for hostnames          | client (pinned IP) | **delegated to the proxy** |
 
 The client cannot pin the destination address through a tunnel, so SSRF
 protection for hostnames in proxy mode depends on the proxy and its
