@@ -132,3 +132,57 @@ final newline, manifest-last commit, report delivery and fresh-session restore.
 If any required operation is unavailable or transforms bytes, document it and
 fail closed without claiming compatibility. Exercise a partial upload, corrupt
 read-back and stale session; previous committed generations must remain usable.
+
+## Cowork on the web + trusted network profile
+
+Claude Cowork / Claude Code on the web with the **trusted** network policy is a
+supported runtime profile for `web-update-report-gws`.
+
+**What the runtime provides.** A Linux container with Python and local scratch
+space, scoped to one session: installed packages and local files do not
+survive it, so durable state lives only in Drive. Install the dependency at
+the start of every session (PyPI is on the trusted allowlist):
+
+```bash
+python -m pip install "pypdf>=6.21.1,<8"
+```
+
+**Custom allowlist.** Outbound HTTP(S) goes through the environment's proxy.
+The owner must add every monitored host **and every redirect target host**
+(for example `www.` variants, CDNs, canonical hosts) to the custom allowlist.
+A host the proxy refuses is a per-target fetch error, not a run failure: for
+`https://` targets the CONNECT is refused (`proxy refused the tunnel: HTTP
+403`), including at a redirect hop. For `http://` targets a proxy denial is an
+ordinary HTTP 403 response that cannot be told apart from an origin 403;
+prefer `https://` targets and do not bypass environment-denied 403s with
+main-agent fetch.
+
+**Proxy mode.** `monitor.py` selects proxy mode per request from the standard
+environment: `HTTPS_PROXY`/`https_proxy` for `https://` targets,
+`HTTP_PROXY`/`http_proxy` for `http://` targets. Hosts matched by
+`NO_PROXY`/`no_proxy` (`*`, exact hosts, domain suffixes; no CIDR) use the
+direct path. Only `http://` proxy URLs are supported; credentials in the proxy
+URL are sent as `Proxy-Authorization` and never logged. `https://` targets use
+a CONNECT tunnel with end-to-end TLS (SNI and certificate hostname
+verification against the default CA store; a proxy CA supplied via
+`SSL_CERT_FILE` is honored). `http://` targets use an absolute-URI request.
+
+| Check | Direct mode | Proxy mode |
+| --- | --- | --- |
+| Scheme, port, URL credentials, sensitive query names | client | client |
+| Per-hop redirect validation, redirect limit | client | client |
+| 10 MiB size cap, connect/read/total deadlines, content handling | client | client |
+| Public-address check for IP-literal hosts | client | client |
+| DNS resolution and public-IP enforcement for hostnames | client (pinned IP) | **delegated to the proxy** |
+
+The client cannot pin the destination address through a tunnel, so SSRF
+protection for hostnames in proxy mode depends on the proxy and its
+allowlist. Direct mode is unchanged.
+
+**Drive state** is handled exactly as above through the claude.ai Drive
+connector; proxy mode only affects the monitor's public-web fetches.
+
+**Status: unverified.** The G0–G5 live gates — connector byte-exact
+round-trip, allowlisted fetch through the proxy, cross-session restore and an
+unattended run — have **not** been verified against a live Cowork web session.
+Offline unit tests cover the proxy fetch path only with mocked sockets.

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import codecs
 import hashlib
 import http.client
@@ -23,10 +24,11 @@ import stat
 import sys
 import tempfile
 import threading
+import urllib.request
 import xml.etree.ElementTree as ET  # ruff: ignore[suspicious-xml-etree-import]
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import unified_diff
 from email.message import Message
 from html.parser import HTMLParser
@@ -267,14 +269,29 @@ class Document:
 
 
 @dataclass(frozen=True, slots=True)
+class _ProxyConfig:
+    """An HTTP forward proxy taken from the standard proxy environment."""
+
+    host: str
+    port: int
+    # Precomputed Basic credentials; excluded from repr so they are never logged.
+    authorization: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class _ResolvedTarget:
-    """One URL resolved to the public addresses used for its request."""
+    """One URL resolved to the public addresses used for its request.
+
+    In proxy mode ``proxy`` is set and ``addresses`` is empty: DNS resolution
+    and destination-IP enforcement are delegated to the proxy.
+    """
 
     url: str
     scheme: str
     host: str
     port: int
     addresses: tuple[str, ...]
+    proxy: _ProxyConfig | None = None
 
 
 class _ResolverJob:
@@ -755,10 +772,93 @@ def _resolve_public_url(url: str, *, deadline: float | None = None) -> _Resolved
     if port == 0:
         raise MonitorError("source port must not be zero")
     port = port if port is not None else (443 if scheme == "https" else 80)
-    addresses = _resolve_addresses(host, port, deadline)
+    return _build_target(url, scheme, host, port, deadline)
+
+
+def _build_target(
+    url: str, scheme: str, host: str, port: int, deadline: float | None
+) -> _ResolvedTarget:
+    """Resolve a validated URL directly, or defer resolution to the proxy."""
+    proxy = _proxy_for_target(scheme, host)
+    if proxy is None:
+        addresses = _resolve_addresses(host, port, deadline)
+    else:
+        _reject_non_public_literal(host)
+        addresses = ()
     if deadline is not None:
         _remaining(deadline)
-    return _ResolvedTarget(url, scheme, host, port, addresses)
+    return _ResolvedTarget(url, scheme, host, port, addresses, proxy)
+
+
+# Proxy mode
+# ----------
+# When the standard proxy environment configures a forward proxy for a target
+# scheme (HTTPS_PROXY/https_proxy for https, HTTP_PROXY/http_proxy for http) and
+# NO_PROXY/no_proxy does not bypass the target host, requests go through that
+# proxy: https uses a CONNECT tunnel followed by TLS with SNI and certificate
+# hostname verification against the default CA store (SSL_CERT_FILE is honored
+# by OpenSSL), and http uses an absolute-URI request. Every client-side URL check
+# (scheme, port, credentials, sensitive query names, per-hop redirect validation,
+# redirect limit, size cap, deadlines, content handling) still applies, and IP
+# literal hosts are still rejected when non-public. The client cannot pin the
+# destination address through a proxy, so DNS resolution and public/private
+# destination-IP enforcement for hostnames are delegated to the proxy. Without
+# a configured proxy, or for bypassed hosts, the direct pinned-IP path is used.
+
+
+def _parse_proxy_url(value: str) -> _ProxyConfig:
+    """Parse an http:// proxy URL without ever echoing it in errors."""
+    try:
+        parsed = urlsplit(value.strip())
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise MonitorError("configured proxy URL is invalid") from None
+    if parsed.scheme.lower() != "http":
+        raise MonitorError(
+            "unsupported proxy URL scheme; only http:// proxies are supported"
+        )
+    if not host or port == 0:
+        raise MonitorError("configured proxy URL is invalid")
+    authorization = None
+    if parsed.username is not None or parsed.password is not None:
+        credentials = (
+            f"{unquote(parsed.username or '')}:{unquote(parsed.password or '')}"
+        )
+        token = base64.b64encode(credentials.encode()).decode("ascii")
+        authorization = f"Basic {token}"
+    return _ProxyConfig(host, port or 80, authorization)
+
+
+def _proxy_for_target(scheme: str, host: str) -> _ProxyConfig | None:
+    """Return the environment proxy for one target, or None for direct mode."""
+    proxies = urllib.request.getproxies_environment()
+    proxy_url = proxies.get(scheme)
+    if not proxy_url or _bypasses_proxy(host, proxies.get("no", "")):
+        return None
+    return _parse_proxy_url(proxy_url)
+
+
+def _bypasses_proxy(host: str, no_proxy: str) -> bool:
+    """Match NO_PROXY entries: '*', exact hosts, and domain suffixes."""
+    normalized = host.rstrip(".").lower()
+    for entry in no_proxy.split(","):
+        name = entry.strip().strip("[]").strip(".").lower()
+        if name == "*":
+            return True
+        if name and (normalized == name or normalized.endswith(f".{name}")):
+            return True
+    return False
+
+
+def _reject_non_public_literal(host: str) -> None:
+    """Keep the public-address check for IP literal hosts in proxy mode."""
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if not _is_public_unicast(literal):
+        raise MonitorError("source must resolve only to public IP addresses")
 
 
 def _is_public_unicast(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -890,10 +990,104 @@ def _wrap_tls(sock: socket.socket, host: str, deadline: float) -> _DeadlineSSLSo
     return wrapped
 
 
+def _connect_proxy_socket(proxy: _ProxyConfig, *, deadline: float) -> socket.socket:
+    """Connect to the configured proxy under the shared fetch deadline."""
+    try:
+        infos = _RESOLVER_POOL.resolve(
+            socket.getaddrinfo,
+            (proxy.host, proxy.port),
+            {"type": socket.SOCK_STREAM},
+            _remaining(deadline),
+        )
+    except socket.gaierror as exc:
+        raise MonitorError("proxy hostname resolution failed") from exc
+    last_error: OSError | None = None
+    for family, socktype, proto, _, sockaddr in infos:
+        sock = _DeadlineSocket(family, socktype, proto)
+        sock.set_deadline(deadline)
+        try:
+            sock.settimeout(_remaining(deadline))
+            sock.connect(sockaddr)
+        except BaseException as exc:
+            sock.close()
+            if isinstance(exc, TimeoutError) or not isinstance(exc, OSError):
+                raise
+            last_error = exc
+        else:
+            return sock
+    raise MonitorError("connection to the configured proxy failed") from last_error
+
+
+def _establish_tunnel(
+    sock: socket.socket,
+    target: _ResolvedTarget,
+    proxy: _ProxyConfig,
+    deadline: float,
+) -> None:
+    """Open a CONNECT tunnel to the target through the proxy."""
+    try:
+        host = target.host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise MonitorError("source host cannot be encoded for the proxy") from None
+    authority = f"[{host}]:{target.port}" if ":" in host else f"{host}:{target.port}"
+    lines = [
+        f"CONNECT {authority} HTTP/1.1",
+        f"Host: {authority}",
+        f"User-Agent: {_USER_AGENT}",
+    ]
+    if proxy.authorization is not None:
+        lines.append(f"Proxy-Authorization: {proxy.authorization}")
+    sock.settimeout(_remaining(deadline))
+    sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+    sock.settimeout(_remaining(deadline))
+    response = http.client.HTTPResponse(sock, method="CONNECT")
+    try:
+        response.begin()
+    finally:
+        response.close()
+    if not 200 <= response.status < 300:
+        message = f"proxy refused the tunnel: HTTP {response.status}"
+        raise MonitorError(message)
+
+
+def _proxy_transport(
+    raw_socket: socket.socket,
+    target: _ResolvedTarget,
+    proxy: _ProxyConfig,
+    deadline: float,
+) -> socket.socket:
+    """Return the socket that carries the request to the target via the proxy."""
+    if target.scheme != "https":
+        return raw_socket
+    _establish_tunnel(raw_socket, target, proxy, deadline)
+    return _wrap_tls(raw_socket, target.host, deadline)
+
+
+def _open_proxy_connection(
+    target: _ResolvedTarget, proxy: _ProxyConfig, *, deadline: float
+) -> http.client.HTTPConnection:
+    """Open an HTTP connection through the configured forward proxy."""
+    raw_socket = _connect_proxy_socket(proxy, deadline=deadline)
+    try:
+        active_socket = _proxy_transport(raw_socket, target, proxy, deadline)
+        connection = http.client.HTTPConnection(
+            target.host,
+            port=target.port,
+            timeout=_remaining(deadline),
+        )
+        connection.sock = active_socket
+    except BaseException:
+        raw_socket.close()
+        raise
+    return connection
+
+
 def _open_connection(
     target: _ResolvedTarget, *, deadline: float
 ) -> http.client.HTTPConnection:
     """Open an HTTP connection whose socket is pinned to a validated address."""
+    if target.proxy is not None:
+        return _open_proxy_connection(target, target.proxy, deadline=deadline)
     last_error: BaseException | None = None
     for address in target.addresses:
         raw_socket: socket.socket | None = None
@@ -1010,16 +1204,19 @@ def _open_response(
         transport_socket = connection.sock
         if transport_socket is not None:
             transport_socket.settimeout(_remaining(deadline))
-        connection.request(
-            "GET",
-            _request_target(target.url),
-            headers={
-                "Accept-Encoding": "identity",
-                "Connection": "close",
-                "Host": _host_header(target),
-                "User-Agent": _USER_AGENT,
-            },
-        )
+        request_target = _request_target(target.url)
+        headers = {
+            "Accept-Encoding": "identity",
+            "Connection": "close",
+            "Host": _host_header(target),
+            "User-Agent": _USER_AGENT,
+        }
+        if target.proxy is not None and target.scheme == "http":
+            # Plain HTTP through a forward proxy uses the absolute-URI form.
+            request_target = f"http://{_host_header(target)}{request_target}"
+            if target.proxy.authorization is not None:
+                headers["Proxy-Authorization"] = target.proxy.authorization
+        connection.request("GET", request_target, headers=headers)
         _remaining(deadline)
         response = connection.getresponse()
         yield response, transport_socket
@@ -1096,7 +1293,11 @@ def _fetch_once(
 
 
 def fetch_document(url: str, *, timeout: float, max_bytes: int) -> Document:
-    """Fetch one public HTTP(S) document with pinned, bounded connections."""
+    """Fetch one public HTTP(S) document with pinned, bounded connections.
+
+    When the standard proxy environment applies to a target, that hop goes
+    through the proxy instead; see the "Proxy mode" notes above.
+    """
     if timeout <= 0 or max_bytes <= 0:
         raise MonitorError("numeric limits must be positive")
     deadline = monotonic() + timeout
