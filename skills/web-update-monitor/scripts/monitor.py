@@ -46,6 +46,7 @@ _DEFAULT_MAX_DIFF_BYTES = 65_536
 _DEFAULT_MAX_DIFF_COMPLEXITY = 4_000_000
 _DEFAULT_TIMEOUT = 30.0
 _DEFAULT_MAX_REDIRECTS = 10
+_HTTP_FORBIDDEN = 403
 _VERSION = "0.1.0"
 _USER_AGENT = f"wsum/{_VERSION}"
 _MAX_NAVIGATION_LINKS_FILE_BYTES = 512 * 1024
@@ -1286,6 +1287,11 @@ def _validate_response(
     return length
 
 
+def _is_proxied_http(target: _ResolvedTarget) -> bool:
+    """Return whether the hop is a plain-HTTP request sent via a forward proxy."""
+    return target.proxy is not None and target.scheme == "http"
+
+
 def _fetch_once(
     target: _ResolvedTarget,
     *,
@@ -1298,6 +1304,10 @@ def _fetch_once(
         redirected = _redirect_target(response, target, redirect_count, deadline)
         if redirected is not None:
             return redirected
+        if response.status == _HTTP_FORBIDDEN and _is_proxied_http(target):
+            # A forward proxy's denial of a plain-HTTP target is final for that
+            # target; it must not trigger the agent-fetch fallback.
+            raise MonitorError("proxy refused the request: HTTP 403")
         declared_length = _validate_response(response, max_bytes, source_url=target.url)
         body = _read_response_limited(
             response,

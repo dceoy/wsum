@@ -689,3 +689,54 @@ def test_webhook_check_runs_on_canonical_host_before_target_build(
     assert monitor.url_has_credentials(nested)
     with pytest.raises(MonitorError, match="credential"):
         monitor._resolve_public_url(nested)
+
+
+def test_proxied_http_403_is_a_final_per_target_error(
+    monkeypatch: pytest.MonkeyPatch, harness: _ProxyHarness
+) -> None:
+    _set_proxies(monkeypatch, HTTP_PROXY=_PROXY)
+    _Connection.responses = [_Response(403)]
+
+    with pytest.raises(MonitorError, match="proxy refused the request") as caught:
+        fetch_document("http://example.com/", timeout=5.0, max_bytes=1024)
+
+    assert not isinstance(caught.value, monitor.HTTPStatusError)
+    del harness
+
+
+def test_proxied_http_redirect_hop_403_is_final(
+    monkeypatch: pytest.MonkeyPatch, harness: _ProxyHarness
+) -> None:
+    _set_proxies(monkeypatch, HTTP_PROXY=_PROXY)
+    _Connection.responses = [
+        _Response(302, headers={"Location": "http://blocked.example/"}),
+        _Response(403),
+    ]
+
+    with pytest.raises(MonitorError, match="proxy refused") as caught:
+        fetch_document("http://example.com/", timeout=5.0, max_bytes=1024)
+
+    assert not isinstance(caught.value, monitor.HTTPStatusError)
+    del harness
+
+
+@pytest.mark.parametrize(
+    ("scheme", "proxy"), [("https", _PROXY), ("http", ""), ("http", _PROXY)]
+)
+def test_other_403_responses_keep_fallback_eligible_status_error(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: _ProxyHarness,
+    scheme: str,
+    proxy: str,
+) -> None:
+    if proxy:
+        _set_proxies(monkeypatch, HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
+    if scheme == "http" and proxy:
+        monkeypatch.setenv("NO_PROXY", "example.com")
+    _Connection.responses = [_Response(403)]
+
+    with pytest.raises(monitor.HTTPStatusError) as caught:
+        fetch_document(f"{scheme}://example.com/", timeout=5.0, max_bytes=1024)
+
+    assert caught.value.status == 403
+    del harness
