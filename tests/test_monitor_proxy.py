@@ -637,7 +637,16 @@ def test_connect_proxy_socket_handles_resolution_failures(
 
 
 @pytest.mark.parametrize(
-    "host", ["%31%32%37.0.0.1", "%31%32%37%2e0%2e0%2e1", "example%2ecom", "a%"]
+    "host",
+    [
+        "%31%32%37.0.0.1",
+        "%31%32%37%2e0%2e0%2e1",
+        "example%2ecom",
+        "a%",
+        "﹪31﹪32﹪37.0.0.1",
+        "％３１.0.0.1",
+        "hooks.slack.com％2e",
+    ],
 )
 def test_percent_escaped_hosts_are_rejected_in_proxy_and_direct_mode(
     monkeypatch: pytest.MonkeyPatch, host: str
@@ -658,6 +667,19 @@ def test_percent_escaped_redirect_host_is_rejected(
     _Connection.responses = [
         _Response(302, headers={"Location": "http://%31%32%37.0.0.1/"})
     ]
+
+    with pytest.raises(MonitorError, match="percent escapes"):
+        fetch_document("http://example.com/", timeout=5.0, max_bytes=1024)
+
+    assert len(harness.connections) == 1
+
+
+@pytest.mark.parametrize("host", ["﹪31﹪32﹪37.0.0.1", "％３１.0.0.1"])
+def test_fullwidth_percent_redirect_host_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, harness: _ProxyHarness, host: str
+) -> None:
+    _set_proxies(monkeypatch, HTTP_PROXY=_PROXY)
+    _Connection.responses = [_Response(302, headers={"Location": f"http://{host}/"})]
 
     with pytest.raises(MonitorError, match="percent escapes"):
         fetch_document("http://example.com/", timeout=5.0, max_bytes=1024)

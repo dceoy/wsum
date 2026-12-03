@@ -797,6 +797,9 @@ def _build_target(
         encoded = host.encode("idna").decode("ascii")
     except UnicodeError:
         raise MonitorError("source host cannot be encoded") from None
+    # IDNA (NFKC) folds fullwidth percent signs into ASCII "%", so re-check.
+    if "%" in encoded:
+        raise MonitorError("source host must not contain percent escapes")
     host = encoded.rstrip(".")
     proxy = _proxy_for_target(scheme, host)
     if proxy is None:
