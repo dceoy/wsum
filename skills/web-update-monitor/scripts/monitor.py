@@ -767,6 +767,8 @@ def _resolve_public_url(url: str, *, deadline: float | None = None) -> _Resolved
         raise MonitorError("credential-bearing URL query is not allowed")
     if any(character in host for character in "\r\n"):
         raise MonitorError("source host contains control characters")
+    if "%" in host:
+        raise MonitorError("source host must not contain percent escapes")
     if _is_webhook_credential_path(host, unquote(parsed.path)):
         raise MonitorError("webhook credential URLs are not allowed")
     if port == 0:

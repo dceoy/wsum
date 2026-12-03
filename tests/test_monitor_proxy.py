@@ -634,3 +634,32 @@ def test_connect_proxy_socket_handles_resolution_failures(
 
     with pytest.raises(TimeoutError):
         monitor._connect_proxy_socket(_PROXY_CONFIG, deadline=monitor.monotonic() - 1)
+
+
+@pytest.mark.parametrize(
+    "host", ["%31%32%37.0.0.1", "%31%32%37%2e0%2e0%2e1", "example%2ecom", "a%"]
+)
+def test_percent_escaped_hosts_are_rejected_in_proxy_and_direct_mode(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    for proxied in (True, False):
+        if proxied:
+            monkeypatch.setenv("HTTP_PROXY", _PROXY)
+        else:
+            monkeypatch.delenv("HTTP_PROXY", raising=False)
+        with pytest.raises(MonitorError, match="percent escapes"):
+            monitor._resolve_public_url(f"http://{host}/")
+
+
+def test_percent_escaped_redirect_host_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, harness: _ProxyHarness
+) -> None:
+    _set_proxies(monkeypatch, HTTP_PROXY=_PROXY)
+    _Connection.responses = [
+        _Response(302, headers={"Location": "http://%31%32%37.0.0.1/"})
+    ]
+
+    with pytest.raises(MonitorError, match="percent escapes"):
+        fetch_document("http://example.com/", timeout=5.0, max_bytes=1024)
+
+    assert len(harness.connections) == 1
