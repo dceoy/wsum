@@ -1,6 +1,7 @@
 """Tests for the monitor fetcher's proxy mode."""
 
 # pyright: reportPrivateUsage=false
+# ruff: file-ignore[ambiguous-unicode-character-string]
 
 from __future__ import annotations
 
@@ -445,7 +446,7 @@ def _proxy_target(
 @pytest.mark.parametrize(
     ("host", "authority"),
     [
-        ("bücher.example", b"xn--bcher-kva.example:443"),
+        ("xn--bcher-kva.example", b"xn--bcher-kva.example:443"),
         ("2606:4700::1111", b"[2606:4700::1111]:443"),
     ],
 )
@@ -463,18 +464,57 @@ def test_establish_tunnel_formats_authority(host: str, authority: bytes) -> None
     assert len(sock.timeouts) == 2
 
 
-def test_establish_tunnel_rejects_unencodable_host() -> None:
-    sock = _ProxySocket()
+@pytest.mark.parametrize(
+    "host",
+    [
+        "１２７.０.０.１",
+        "１２７。０。０。１",
+        "１２７．０．０．１",
+        "１０.０.０.１",
+        "１６９.２５４.１６９.２５４",
+        "０ｘ７ｆ.１",
+        "127.0.0.1.",
+        "0x7f.1.",
+        "10.0.0.1.",
+        "１２７.０.０.１。",
+    ],
+)
+def test_proxy_mode_rejects_normalized_non_public_literals(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", _PROXY)
+    with pytest.raises(MonitorError, match="public IP"):
+        monitor._resolve_public_url(f"https://{host}/")
 
+
+def test_proxy_mode_normalizes_host_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", _PROXY)
+    for url, host in (
+        ("https://９３.１８４.２１６.３４/", "93.184.216.34"),
+        ("https://93.184.216.34./", "93.184.216.34"),
+        ("https://bücher.example./", "xn--bcher-kva.example"),
+    ):
+        assert monitor._resolve_public_url(url).host == host
+
+
+def test_no_proxy_uses_normalized_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", _PROXY)
+    monkeypatch.setenv("NO_PROXY", "xn--bcher-kva.example")
+
+    def resolve(*_args: object, **_kwargs: object) -> list[tuple[Any, ...]]:
+        return [(2, 1, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(monitor.socket, "getaddrinfo", resolve)
+    assert monitor._resolve_public_url("https://bücher.example/").proxy is None
+
+
+@pytest.mark.parametrize("host", ["a" * 64 + ".example", ".", "a..b"])
+def test_resolve_public_url_rejects_unencodable_host(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", _PROXY)
     with pytest.raises(MonitorError, match="cannot be encoded"):
-        monitor._establish_tunnel(
-            sock,  # pyright: ignore[reportArgumentType]
-            _proxy_target("a" * 64 + ".example"),
-            monitor._ProxyConfig("p", 1),
-            monitor.monotonic() + 5,
-        )
-
-    assert sock.sent == b""
+        monitor._resolve_public_url(f"https://{host}/")
 
 
 def test_establish_tunnel_propagates_malformed_proxy_reply() -> None:

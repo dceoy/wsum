@@ -779,6 +779,13 @@ def _build_target(
     url: str, scheme: str, host: str, port: int, deadline: float | None
 ) -> _ResolvedTarget:
     """Resolve a validated URL directly, or defer resolution to the proxy."""
+    # Normalize once so every check and the proxy CONNECT target see the same
+    # ASCII host: IDNA maps fullwidth digits/dots to ASCII, and a trailing dot
+    # must not hide an IP literal.
+    try:
+        host = host.encode("idna").decode("ascii").rstrip(".")
+    except UnicodeError:
+        raise MonitorError("source host cannot be encoded") from None
     proxy = _proxy_for_target(scheme, host)
     if proxy is None:
         addresses = _resolve_addresses(host, port, deadline)
@@ -1030,10 +1037,7 @@ def _establish_tunnel(
     deadline: float,
 ) -> None:
     """Open a CONNECT tunnel to the target through the proxy."""
-    try:
-        host = target.host.encode("idna").decode("ascii")
-    except UnicodeError:
-        raise MonitorError("source host cannot be encoded for the proxy") from None
+    host = target.host
     authority = f"[{host}]:{target.port}" if ":" in host else f"{host}:{target.port}"
     lines = [
         f"CONNECT {authority} HTTP/1.1",
