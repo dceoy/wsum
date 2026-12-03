@@ -2,14 +2,14 @@
 name: web-update-report-gws
 description: Wrap web-update-report with CSV/Spreadsheet input projection, verified Google Drive workspace persistence and report delivery, and optional single-source Google Docs/Markdown context.
 license: MIT
-compatibility: Requires installed web-update-report and web-update-monitor skills, scratch storage, Google Sheets reads for Spreadsheet inputs, and Google Drive read/write for reports and workspace text files. When a context source is supplied, full authenticated Docs/Drive reads are required.
+compatibility: Requires the installed web-update-report skill, scratch storage, Google Sheets reads for Spreadsheet inputs, and Google Drive read/write for reports and workspace text files. When a context source is supplied, full authenticated Docs/Drive reads are required.
 ---
 
 # Google Workspace Web Update Report Wrapper
 
 Use this Google Workspace entrypoint with two required resources: one targets table (local CSV, Drive CSV, or Google Spreadsheet) and one existing Google Drive output folder. Optionally accept one explicit Google Doc/Drive Markdown context source. This wrapper restores the workspace, projects current input, invokes `web-update-report` for the complete local reporting workflow, persists every core transition, and delivers completed canonical Markdown reports. Do not ask users to invoke child skills separately.
 
-`web-update-report` owns monitor → materiality → research → finalize using `web-update-monitor` and its own research procedure. This wrapper owns only Google input/context resolution, workspace transport, synchronous persistence handoffs, completion checks, and idempotent delivery. Keep Google integration outside both local skills and introduce no second semantic journal, research state, or report queue.
+`web-update-report` owns monitor → materiality → research → finalize using its bundled core scripts and its own research procedure. This wrapper owns only Google input/context resolution, workspace transport, synchronous persistence handoffs, completion checks, and idempotent delivery. Keep Google integration outside the local skill and introduce no second semantic journal, research state, or report queue.
 
 ## Google Drive connector text transport (Cowork-compatible)
 
@@ -77,7 +77,7 @@ Without a context source, retain target-driven behavior. Never infer a source fr
 
 ### Apply supplied context
 
-Pass the **same complete text** as internal resolved context (not a public inline input) to `web-update-report`, which forwards it to every monitor materiality review (including resumed reviews) and to research for material updates. Do not forward the Google source reference or scratch path. It supplements current `keywords` for relevance and reporting, but cannot add or disable targets, change fetching/traversal, or alter transaction state. When context is absent, invoke the local skill without context. Do not re-finalize previous reports.
+Pass the **same complete text** as internal resolved context (not a public inline input) to `web-update-report`, which applies it to every materiality review (including resumed reviews) and to research for material updates. Do not forward the Google source reference or scratch path. It supplements current `keywords` for relevance and reporting, but cannot add or disable targets, change fetching/traversal, or alter transaction state. When context is absent, invoke the local skill without context. Do not re-finalize previous reports.
 
 ## Architecture
 
@@ -93,7 +93,7 @@ flowchart LR
     WORKSPACE --> GWS
     ORCH -->|after every core call| GWS
     GWS -->|verified snapshot / resume| ORCH
-    ORCH --> CORE["web-update-monitor: check / pending / materiality"]
+    ORCH --> CORE["web-update-report core: check / pending / finalize"]
     CORE -->|pending review| ORCH
     ORCH -->|material changes only| RESEARCH["Research / synthesis within web-update-report"]
     RESEARCH -->|one Markdown section| ORCH
@@ -112,10 +112,10 @@ The Drive workspaces folder retains three verified manifests and their text payl
 
 ## Required orchestration (single entrypoint)
 
-Call `web-update-report-gws` once per run. Resolve the installed `web-update-report` and `web-update-monitor` skills before starting; read the local orchestrator's instructions. Follow this resumable sequence:
+Call `web-update-report-gws` once per run. Resolve the installed `web-update-report` skill before starting; read its instructions. Follow this resumable sequence:
 
 1. Resolve and validate optional common context before any workspace mutation. Restore and validate the immutable Drive folder binding, newest verified text snapshot, and delivery ledger; initialize only for a genuinely fresh output folder. Acquire and validate the current selected CSV/Spreadsheet, projecting it to `internal/gws/targets.csv`. Persist initialization/projection before invoking local monitoring; never use an old projection when current input fails.
-2. **Invoke `web-update-report`**, supplying the restored `WORKSPACE`, validated `TARGETS_CSV`, complete internally resolved context if present, output language/instructions, and the **required synchronous persistence handoff** below. It reconciles/resumes pending reviews, checks targets, recovers website HTTP 403 through monitor ingest, judges materiality, researches material updates, and finalizes once per URL. Follow that skill rather than running a parallel monitoring loop here.
+2. **Invoke `web-update-report`**, supplying the restored `WORKSPACE`, validated `TARGETS_CSV`, complete internally resolved context if present, output language/instructions, and the **required synchronous persistence handoff** below. It reconciles/resumes pending reviews, checks targets, recovers website HTTP 403 through core ingest, judges materiality, researches material updates, and finalizes once per URL. Follow that skill rather than running a parallel monitoring loop here.
 3. **Persist during the invocation.** After every core `pending` (list/detail), `check`, `ingest`, `discard`, and `finalize`, receive control and run **Persist JSON state and immutable content-addressed objects** below. The `next-generation` preflight verifies the current Drive identity and compares the workspace with its committed manifest; skip only an unchanged generation. Acknowledge changes only after the new snapshot verifies. Even pending inspection can recover writes; check error returns too. Stop orchestration and delivery on any persistence error.
 4. **Verify completion independently.** After the local workflow returns, refresh public pending state with the current targets projection and persist this command's possible recovery writes through the same handoff. Defer any report whose run ID remains pending; any `blocked` recovery entry with unknown run ID defers all delivery. Local completion does not establish Drive durability.
 5. **Publish completed runs only.** Enumerate canonical `output/report/<run-id>.md` files, including undelivered historical runs, and follow the exact-name lookup, read-back verification, and delivery ledger procedure below. Persist after recording delivery. Do not enrich, edit, or overwrite a previously delivered canonical report because later research becomes available.
@@ -124,7 +124,7 @@ The handoff is an agent-level procedure, not a new helper option or background j
 
 ## Claude Code Routines
 
-The entrypoint uses the installed local report and monitor skills, Python >=3.11 with
+The entrypoint uses the installed `web-update-report` skill, Python >=3.11 with
 `pypdf`, scratch storage, the selected Google Drive resources and (for
 Spreadsheet targets) Sheets cell-value reads. Resolve tools as needed rather
 than enumerating them in a mandatory preflight.
@@ -156,7 +156,8 @@ compatibility of this profile is still unverified.
 The composite's deterministic work is implemented by
 `scripts/gws.py` (Python standard library only); Google connector calls
 remain the agent's responsibility. Resolve `GWS_SKILL_DIR` from the installed
-composite and `WEB_UPDATE_MONITOR_SKILL_DIR` from installed core skill discovery.
+composite and `WEB_UPDATE_REPORT_SKILL_DIR` from the installed `web-update-report`
+skill, which bundles the core `scripts/workspace.py`.
 
 Download the newest committed `wsum-json-1` manifest by exact Drive ID.
 Load small state fields directly from its JSON. For every
@@ -201,20 +202,20 @@ without changing its encoding or line endings.
 python "$GWS_SKILL_DIR/scripts/gws.py" project \
   --sheet-json "$SHEET_JSON" \
   --targets "$WORKSPACE/internal/gws/targets.csv" \
-  --core-skill-dir "$WEB_UPDATE_MONITOR_SKILL_DIR"
+  --core-skill-dir "$WEB_UPDATE_REPORT_SKILL_DIR"
 
 # Local CSV
 python "$GWS_SKILL_DIR/scripts/gws.py" project \
   --csv "$SOURCE_CSV" \
   --targets "$WORKSPACE/internal/gws/targets.csv" \
-  --core-skill-dir "$WEB_UPDATE_MONITOR_SKILL_DIR"
+  --core-skill-dir "$WEB_UPDATE_REPORT_SKILL_DIR"
 
 # Google Drive CSV, downloaded by its exact file ID
 python "$GWS_SKILL_DIR/scripts/gws.py" project \
   --drive-csv "$SOURCE_CSV" \
   --drive-size "$DRIVE_CSV_SIZE" \
   --targets "$WORKSPACE/internal/gws/targets.csv" \
-  --core-skill-dir "$WEB_UPDATE_MONITOR_SKILL_DIR"
+  --core-skill-dir "$WEB_UPDATE_REPORT_SKILL_DIR"
 ```
 
 Use exactly one source option. The helper validates the staged CSV with the
@@ -288,7 +289,7 @@ The **only required resource inputs** (prompt or Routine configuration) are:
 - **Output folder:** one existing Google Drive folder URL/ID, used as the parent of managed `workspaces/` and `reports/` folders.
 
 Optionally supply only one `Context source:` with a Google Doc/Drive Markdown URL or ID; inline context, multiple sources, and local Markdown paths are not supported. When supplied, the orchestrator resolves and validates the text once before mutations and propagates it to monitoring judgment and research; it is not part of the targets table or persistent state. No worksheet name, range, workspace directory, state file, or report folder
-needs to be supplied. The agent discovers all three installed dependencies and creates
+needs to be supplied. The agent discovers the installed `web-update-report` dependency and creates
 a fresh local scratch workspace automatically on each invocation. An optional
 worksheet/range override can select a non-default tab.
 
@@ -308,7 +309,7 @@ Missing, duplicated, replaced or moved resources stop execution.
 For initialization only, require no binding or managed child folders. Create
 both children, re-list and verify returned IDs. Initialize the delivery ledger,
 project the current targets, and commit the initial text snapshot before
-creating the binding or calling monitor `check`. Generate the binding with:
+creating the binding or calling core `check`. Generate the binding with:
 
 ```bash
 python "$GWS_SKILL_DIR/scripts/gws.py" folder-binding \
@@ -451,7 +452,6 @@ truncate or convert state into a monolithic archive.
    `NEXT_JSON` with the verified `{id,size,sha256}` of that chunk.
 
 4. For each external-object SHA-256, construct exactly one receipt mode:
-
    - **New object:** `{"head":<head-ref>,"readbacks":{DriveID:localDecodedFile,...}}`.
      The files must be exact-ID downloads of every newly created chunk.
    - **Reused object:** `{"head":<head-ref>,"previous_manifest":"/scratch/previous.json"}`.
@@ -516,11 +516,11 @@ ambiguous Drive create requires exact-name listing and exact-ID
 verification, not blind retry. Two writers are unsupported; listing
 checks do not provide atomic compare-and-swap.
 
-## Resolve installed dependencies
+## Resolve the installed dependency
 
-Discover `web-update-report` and `web-update-monitor` independently. Read the installed local orchestrator and its dependencies. Record the monitor root as `WEB_UPDATE_MONITOR_SKILL_DIR` for CSV validation/projection and public pending completion checks. Invoke the local orchestrator with the handoff contract in **Required orchestration**; it owns all monitoring/research/finalization decisions.
+Discover the installed `web-update-report` skill and read its instructions. Record its root as `WEB_UPDATE_REPORT_SKILL_DIR`; its bundled `scripts/workspace.py` is the core used for CSV validation/projection and public pending completion checks. Invoke the local orchestrator with the handoff contract in **Required orchestration**; it owns all monitoring/research/finalization decisions.
 
-Do not assume installed packages are siblings or resolve core scripts relative to this wrapper. Every core command uses the resolved monitor root.
+Do not assume installed skills are siblings or resolve core scripts relative to this wrapper. Every core command uses the resolved `web-update-report` root.
 
 ## Resolve the targets table (CSV or Google Spreadsheet)
 
@@ -603,7 +603,7 @@ Use restored `output/` and `internal/` directly. Keep canonical reports only at 
 To independently verify completion before delivery, use:
 
 ```bash
-python "$WEB_UPDATE_MONITOR_SKILL_DIR/scripts/workspace.py" --workspace "$WORKSPACE" \
+python "$WEB_UPDATE_REPORT_SKILL_DIR/scripts/workspace.py" --workspace "$WORKSPACE" \
   --targets "$TARGETS_CSV" pending
 ```
 

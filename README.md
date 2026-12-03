@@ -6,11 +6,10 @@ Local-first Agent Skills for monitoring public web pages, PDFs, and feeds, resea
 
 | Goal                                               | Invoke                                                           | Required skills |
 | -------------------------------------------------- | ---------------------------------------------------------------- | --------------- |
-| Monitor targets with the core API                  | [`web-update-monitor`](skills/web-update-monitor/SKILL.md)       | Monitor         |
-| Create reports in a local workspace                | [`web-update-report`](skills/web-update-report/SKILL.md)         | Report, monitor |
-| Restore state and deliver reports via Google Drive | [`web-update-report-gws`](skills/web-update-report-gws/SKILL.md) | All three       |
+| Monitor targets and create reports locally         | [`web-update-report`](skills/web-update-report/SKILL.md)         | Report          |
+| Restore state and deliver reports via Google Drive | [`web-update-report-gws`](skills/web-update-report-gws/SKILL.md) | Both            |
 
-`web-update-report` includes research and drafting for material changes. Install each required skill separately from the [packaging workflow](https://github.com/dceoy/wsum/actions/workflows/agent-skills-package.yml?query=branch%3Amain), or use this checkout's `.agents/skills/` discovery links (`.claude/skills/` points to them). Invoke only the chosen entrypoint.
+`web-update-report` bundles the deterministic monitoring core (`scripts/workspace.py`, `scripts/monitor.py`) and includes research and drafting for material changes. The former standalone `web-update-monitor` skill is merged into it; uninstall `web-update-monitor` and use `web-update-report` instead. Install each required skill separately from the [packaging workflow](https://github.com/dceoy/wsum/actions/workflows/agent-skills-package.yml?query=branch%3Amain), or use this checkout's `.agents/skills/` discovery links (`.claude/skills/` points to them). Invoke only the chosen entrypoint.
 
 ## Quick start
 
@@ -46,7 +45,7 @@ Only one external `Context source:` is supported (a local Markdown file); inline
 
 ### Google Workspace reporting (optional)
 
-Install all three skills and invoke:
+Install both skills and invoke:
 
 ```text
 /web-update-report-gws
@@ -65,7 +64,7 @@ flowchart LR
     CSV["Local targets CSV"] --> LOCAL["web-update-report"]
     GCSV["Drive CSV / Google Sheet"] --> GWS["web-update-report-gws"]
     GWS -->|"Restore + validate"| LOCAL
-    LOCAL --> MON["web-update-monitor"]
+    LOCAL --> MON["Bundled core: check / pending"]
     MON -->|"Changed / resumed review"| REVIEW{"Material?"}
     REVIEW -->|Yes| RESEARCH["Research within web-update-report"]
     REVIEW -->|No| FINAL["Core finalize"]
@@ -87,7 +86,7 @@ API updates,https://example.com/releases,breaking API changes,true
 Pricing updates,https://example.com/releases,Report pricing changes,true
 ```
 
-These are **placeholder URLs**, not live monitoring targets. Replace them before running. Repeated exact URLs share one fetch, and changes are material if they match any enabled interest. See the [CSV contract](skills/web-update-monitor/SKILL.md#workspace) for validation and traversal limits.
+These are **placeholder URLs**, not live monitoring targets. Replace them before running. Repeated exact URLs share one fetch, and changes are material if they match any enabled interest. See the [CSV contract](skills/web-update-report/references/workspace-api.md#workspace) for validation and traversal limits.
 
 Local state is separate from the targets CSV:
 
@@ -106,15 +105,15 @@ Only `output/` is user-facing. Do not edit `internal/` by hand. The GWS wrapper 
 
 ## Core CLI (optional)
 
-For debugging or manual orchestration, the monitor provides a deterministic CLI. Its workspace root must already exist:
+For debugging or manual orchestration, the bundled core provides a deterministic CLI. Its workspace root must already exist:
 
 ```bash
 mkdir -p /path/to/workspace
-python skills/web-update-monitor/scripts/workspace.py \
+python skills/web-update-report/scripts/workspace.py \
   --workspace /path/to/workspace --targets /path/to/targets.csv check --compact
 ```
 
-`check` alone does **not** perform an AI materiality review or finalize reports. Use `web-update-report` for end-to-end local reporting. See [monitor commands](skills/web-update-monitor/SKILL.md#interface) for `pending`, `finalize`, `ingest`, and recovery behavior.
+`check` alone does **not** perform an AI materiality review or finalize reports. Use `web-update-report` for end-to-end local reporting. See [core commands](skills/web-update-report/references/workspace-api.md#interface) for `pending`, `finalize`, `ingest`, and recovery behavior.
 
 ## Development
 
@@ -123,6 +122,6 @@ uv sync
 uv run pytest
 ```
 
-[CI](.github/workflows/ci.yml) runs tests, linting, security checks, and validation of all three canonical Agent Skills with [`skills-ref`](https://github.com/agentskills/agentskills/tree/main/skills-ref).
+[CI](.github/workflows/ci.yml) runs tests, linting, security checks, and validation of both canonical Agent Skills with [`skills-ref`](https://github.com/agentskills/agentskills/tree/main/skills-ref).
 
 Keep operational targets CSVs, downloaded content, `output/`, `internal/`, and credentials out of Git. Browser-rendered sources require separately controlled public-network egress; static-fetch failures must not silently trigger a browser.

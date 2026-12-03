@@ -13,7 +13,7 @@ updates:
         patterns:
           - '*'
   - package-ecosystem: pip
-    directory: /skills/web-update-monitor
+    directory: /skills/web-update-report
     schedule:
       interval: daily
     cooldown:
