@@ -6,7 +6,7 @@ license: MIT
 
 # Local Web Update Report
 
-Requires Python 3.11+ with `pypdf >=6.19,<7`, local storage, and public HTTP(S) access. Independent research uses host web search/page reads with a fact-only fallback.
+Requires Python 3.11+ with `pypdf >=6.21.1,<8`, local storage, and public HTTP(S) access. Independent research uses host web search/page reads with a fact-only fallback.
 
 Use this entrypoint for the complete local monitor → materiality → research → finalize workflow. A valid local targets CSV and a persistent local workspace are required, but their paths may be omitted to use the working-directory defaults below. The CSV is independent of the workspace and may have any filename. Keep one writer per workspace. Reports remain at `output/report/<run-id>.md`; no Google connector, delivery ledger, snapshot transport, or remote output folder is required.
 

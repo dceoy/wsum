@@ -140,6 +140,17 @@ Run only one Routine per workspace at a time; timestamps are not a lock.
 A manual first run and cross-session restore test are recommended before
 scheduling. See [the Routines guide](../../docs/claude-code-routines.md).
 
+### Supported runtime profile: Cowork on the web + trusted network
+
+Claude Cowork / Claude Code on the web with the trusted network policy is a
+supported runtime profile; see
+[the profile notes](../../docs/claude-code-routines.md#cowork-on-the-web--trusted-network-profile).
+Its egress goes through an HTTP(S) proxy, so the monitor fetcher runs in proxy
+mode (selected automatically from `HTTPS_PROXY`/`HTTP_PROXY`, honoring
+`NO_PROXY`). Every monitored host and redirect target must be on the owner's
+custom allowlist. Drive state handling in this skill is unchanged. Live
+compatibility of this profile is still unverified.
+
 ## Deterministic local helpers
 
 The composite's deterministic work is implemented by

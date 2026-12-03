@@ -2,7 +2,7 @@
 name: web-update-monitor
 description: Monitor public HTTP(S) websites, PDFs, and feeds for meaningful changes using local state, CSV target lists, configurable-depth reading of newly added links, resumable semantic reviews, and one concise Markdown report per run.
 license: MIT
-compatibility: Requires Python 3.11+ with pypdf >=6.19,<7 and outbound HTTP(S) access to monitored public targets. HTTP 403 fallback additionally requires the host agent's Web fetch capability.
+compatibility: Requires Python 3.11+ with pypdf >=6.21.1,<8 and outbound HTTP(S) access to monitored public targets. HTTP 403 fallback additionally requires the host agent's Web fetch capability.
 ---
 
 # Web Update Monitor
@@ -297,7 +297,7 @@ A composite runtime that externalizes reports must therefore restore any durable
 
 ## Safety and limits
 
-- Static fetching accepts only HTTP(S) URLs that resolve to public IP addresses and revalidates redirects.
+- Static fetching accepts only HTTP(S) URLs that resolve to public IP addresses and revalidates redirects. When the standard `HTTPS_PROXY`/`HTTP_PROXY` environment applies to a target (and `NO_PROXY` does not bypass it), the fetch goes through that proxy: all URL, redirect, size and time checks still apply, but DNS resolution and destination-IP enforcement for hostnames are delegated to the proxy. See [proxy mode](../../docs/claude-code-routines.md#cowork-on-the-web--trusted-network-profile).
 - Never provide credentials or cookies to monitored targets.
 - Escalate only HTTP 403 from the parent static fetch to the documented main-agent Web fetch path. Never auto-escalate other failures or use browser rendering.
 - The monitor bounds fetched bytes, redirects, PDF expansion, XML structure, extracted text, normalized snapshots, and diffs.

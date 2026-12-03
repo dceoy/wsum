@@ -1551,7 +1551,7 @@ def test_run_applies_timeout_to_input_source_url_validation(
     deadlines: list[float | None] = []
 
     def resolve_addresses(
-        _host: str, _port: int, deadline: float | None
+        _host: str, _port: int, deadline: float | None, **_kw: object
     ) -> tuple[str, ...]:
         deadlines.append(deadline)
         message = "DNS resolution exceeded the fetch deadline"
