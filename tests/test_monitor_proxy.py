@@ -423,6 +423,17 @@ def test_proxy_mode_validation_skips_dns_but_checks_ip_literals(
         )
 
 
+@pytest.mark.parametrize(
+    "host", ["127.1", "2130706433", "0x7f.0.0.1", "0177.0.0.1", "0xa9fea9fe"]
+)
+def test_proxy_mode_rejects_legacy_ipv4_literals(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", _PROXY)
+    with pytest.raises(MonitorError, match="public IP"):
+        validate_public_url(f"https://{host}/")
+
+
 def _proxy_target(
     host: str = "example.com", port: int = 443
 ) -> monitor._ResolvedTarget:

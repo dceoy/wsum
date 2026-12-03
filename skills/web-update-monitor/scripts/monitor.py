@@ -856,7 +856,12 @@ def _reject_non_public_literal(host: str) -> None:
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
-        return
+        # Legacy IPv4 forms (127.1, 2130706433, 0x7f.0.0.1) are normalized by
+        # resolvers, so a proxy would connect to them; treat them as literals.
+        try:
+            literal = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return
     if not _is_public_unicast(literal):
         raise MonitorError("source must resolve only to public IP addresses")
 
