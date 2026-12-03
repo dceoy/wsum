@@ -760,3 +760,32 @@ def test_direct_lookup_preserves_root_dot_but_literal_checks_use_stripped_host(
     assert not harness.resolved
     with pytest.raises(MonitorError, match="public IP"):
         monitor._resolve_public_url("https://127.0.0.1./", deadline=end)
+
+
+@pytest.mark.parametrize(
+    ("host", "no_proxy", "expected"),
+    [
+        ("xn--bcher-kva.example", "bücher.example", True),
+        ("www.xn--bcher-kva.example", ".bücher.example", True),
+        ("www.xn--bcher-kva.example", "BÜCHER.example.", True),
+        ("xn--bcher-kva.example", "１２３.example, ｂücher.example", True),
+        ("93.184.216.34", "９３.１８４.２１６.３４", True),
+        ("xn--bcher-kva.example", "bücher.other", False),
+        ("example.com", "a..b, ünencodable..example", False),
+    ],
+)
+def test_no_proxy_entries_are_idna_normalized(
+    host: str, no_proxy: str, *, expected: bool
+) -> None:
+    assert monitor._bypasses_proxy(host, no_proxy) is expected
+
+
+def test_unicode_no_proxy_entry_bypasses_proxy_for_plain_http(
+    monkeypatch: pytest.MonkeyPatch, harness: _ProxyHarness
+) -> None:
+    _set_proxies(monkeypatch, HTTP_PROXY=_PROXY, NO_PROXY="bücher.example")
+
+    target = monitor._resolve_public_url("http://bücher.example/path?q=1")
+
+    assert target.proxy is None
+    assert harness.resolved == ["xn--bcher-kva.example"]

@@ -863,7 +863,7 @@ def _bypasses_proxy(host: str, no_proxy: str) -> bool:
     """Match NO_PROXY entries: '*', exact hosts, and domain suffixes."""
     normalized = host.rstrip(".").lower()
     for entry in no_proxy.split(","):
-        name = entry.strip().strip("[]").strip(".").lower()
+        name = _canonical_host(entry.strip().strip("[]").strip("."))
         if name == "*":
             return True
         if name and (normalized == name or normalized.endswith(f".{name}")):
