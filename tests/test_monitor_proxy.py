@@ -663,3 +663,29 @@ def test_percent_escaped_redirect_host_is_rejected(
         fetch_document("http://example.com/", timeout=5.0, max_bytes=1024)
 
     assert len(harness.connections) == 1
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://ｈｏｏｋｓ.ｓｌａｃｋ.ｃｏｍ/services/T0/B0/secret",
+        "https://hooks.slack.com./services/T0/B0/secret",
+        "https://ＨＯＯＫＳ.slack。com/services/T0/B0/secret",
+        "https://ｄｉｓｃｏｒｄ.ｃｏｍ/api/webhooks/1/secret",
+    ],
+)
+def test_webhook_check_runs_on_canonical_host_before_target_build(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        message = "target built for a credential-bearing webhook URL"
+        raise AssertionError(message)
+
+    monkeypatch.setattr(monitor, "_build_target", fail)
+    with pytest.raises(MonitorError, match="webhook credential"):
+        monitor._resolve_public_url(url)
+    assert monitor.url_has_credentials(url)
+    nested = "https://example.com/?next=" + url
+    assert monitor.url_has_credentials(nested)
+    with pytest.raises(MonitorError, match="credential"):
+        monitor._resolve_public_url(nested)

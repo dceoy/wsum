@@ -688,8 +688,16 @@ def _is_sensitive_query_name(name: str) -> bool:
     )
 
 
+def _canonical_host(host: str) -> str:
+    """Return the lowercase IDNA/ASCII spelling of a host, or the input on failure."""
+    try:
+        return host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return host.lower()
+
+
 def _is_webhook_credential_path(host: str, path: str) -> bool:
-    normalized_host = host.rstrip(".").lower()
+    normalized_host = _canonical_host(host).rstrip(".")
     return (normalized_host == "hooks.slack.com" and path.startswith("/services/")) or (
         normalized_host in {"discord.com", "discordapp.com"}
         and "/api/webhooks/" in path
