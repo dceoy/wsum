@@ -794,12 +794,14 @@ def _build_target(
     # ASCII host: IDNA maps fullwidth digits/dots to ASCII, and a trailing dot
     # must not hide an IP literal.
     try:
-        host = host.encode("idna").decode("ascii").rstrip(".")
+        encoded = host.encode("idna").decode("ascii")
     except UnicodeError:
         raise MonitorError("source host cannot be encoded") from None
+    host = encoded.rstrip(".")
     proxy = _proxy_for_target(scheme, host)
     if proxy is None:
-        addresses = _resolve_addresses(host, port, deadline)
+        # Keep the root dot for the lookup so absolute names skip search domains.
+        addresses = _resolve_addresses(host, port, deadline, lookup_host=encoded)
     else:
         _reject_non_public_literal(host)
         addresses = ()
@@ -895,8 +897,15 @@ def _is_public_unicast(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -
     return not any(address in network for network in _NON_PUBLIC_IPV6_NETWORKS)
 
 
-def _resolve_addresses(host: str, port: int, deadline: float | None) -> tuple[str, ...]:
-    """Resolve one host and reject every non-public result."""
+def _resolve_addresses(
+    host: str, port: int, deadline: float | None, *, lookup_host: str | None = None
+) -> tuple[str, ...]:
+    """Resolve one host and reject every non-public result.
+
+    ``lookup_host`` keeps a root dot for the DNS query; ``host`` is the stripped
+    spelling used for literal checks.
+    """
+    name = host if lookup_host is None else lookup_host
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
@@ -906,11 +915,11 @@ def _resolve_addresses(host: str, port: int, deadline: float | None) -> tuple[st
     else:
         try:
             if deadline is None:
-                infos = socket.getaddrinfo(host, port)
+                infos = socket.getaddrinfo(name, port)
             else:
                 infos = _RESOLVER_POOL.resolve(
                     socket.getaddrinfo,
-                    (host, port),
+                    (name, port),
                     {},
                     _remaining(deadline),
                 )

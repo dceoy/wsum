@@ -740,3 +740,23 @@ def test_other_403_responses_keep_fallback_eligible_status_error(
 
     assert caught.value.status == 403
     del harness
+
+
+@pytest.mark.parametrize("deadline", [None, 5.0])
+def test_direct_lookup_preserves_root_dot_but_literal_checks_use_stripped_host(
+    monkeypatch: pytest.MonkeyPatch, harness: _ProxyHarness, deadline: float | None
+) -> None:
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    end = None if deadline is None else monitor.monotonic() + deadline
+
+    target = monitor._resolve_public_url("https://bücher.example./", deadline=end)
+    assert harness.resolved == ["xn--bcher-kva.example."]
+    assert target.host == "xn--bcher-kva.example"
+
+    harness.resolved.clear()
+    target = monitor._resolve_public_url("https://93.184.216.34./", deadline=end)
+    assert target.addresses == ("93.184.216.34",)
+    assert not harness.resolved
+    with pytest.raises(MonitorError, match="public IP"):
+        monitor._resolve_public_url("https://127.0.0.1./", deadline=end)
