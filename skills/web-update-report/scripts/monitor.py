@@ -259,6 +259,23 @@ class HTTPStatusError(MonitorError):
         super().__init__(f"fetch failed: HTTP {status}")
 
 
+class EgressDeniedError(MonitorError):
+    """The runtime's egress proxy refused to reach a target host (policy denial).
+
+    Raised only in proxy mode for a ``403`` from the forward proxy itself, which
+    is how a trusted-network or allowlist policy reports a host it does not
+    allow. It is deliberately not an :class:`HTTPStatusError`: the origin never
+    answered. ``source_url`` is the refused hop (a redirect target if redirects
+    preceded the denial).
+    """
+
+    def __init__(self, message: str, *, status: int, source_url: str = "") -> None:
+        """Create an error for one proxy-refused hop."""
+        self.status = status
+        self.source_url = source_url
+        super().__init__(message)
+
+
 @dataclass(frozen=True, slots=True)
 class Document:
     """Fetched or local document bytes plus source metadata."""
@@ -1079,6 +1096,10 @@ def _establish_tunnel(
         response.close()
     if not 200 <= response.status < 300:
         message = f"proxy refused the tunnel: HTTP {response.status}"
+        if response.status == _HTTP_FORBIDDEN:
+            raise EgressDeniedError(
+                message, status=response.status, source_url=target.url
+            )
         raise MonitorError(message)
 
 
@@ -1317,9 +1338,13 @@ def _fetch_once(
         if redirected is not None:
             return redirected
         if response.status == _HTTP_FORBIDDEN and _is_proxied_http(target):
-            # A forward proxy's denial of a plain-HTTP target is final for that
-            # target; it must not trigger the agent-fetch fallback.
-            raise MonitorError("proxy refused the request: HTTP 403")
+            # A forward proxy's 403 for a plain-HTTP target cannot be told apart
+            # from an origin 403; both are reported as an egress denial.
+            raise EgressDeniedError(
+                "proxy refused the request: HTTP 403",
+                status=_HTTP_FORBIDDEN,
+                source_url=target.url,
+            )
         declared_length = _validate_response(response, max_bytes, source_url=target.url)
         body = _read_response_limited(
             response,

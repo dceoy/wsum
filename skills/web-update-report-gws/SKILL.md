@@ -133,8 +133,9 @@ Use the connector for direct file IDs, folder listing, snapshot storage and
 Markdown delivery. Do not substitute a Google Drive text preview for binary
 CSV contents or Sheets range values. If an actual operation is unavailable,
 stop with its error; never initialize an empty baseline in place of a failed
-restore. Google egress restrictions are not a reason to bypass network policy
-with main-agent Web fetch.
+restore. Egress restrictions are never a reason to reroute Google connector
+operations or to bypass the container's network policy; only monitored-target
+reads use the documented main-agent Web fetch fallback.
 
 Run only one Routine per workspace at a time; timestamps are not a lock.
 A manual first run and cross-session restore test are recommended before
@@ -142,14 +143,24 @@ scheduling. See [the Routines guide](../../docs/claude-code-routines.md).
 
 ### Supported runtime profile: Cowork on the web + trusted network
 
-Claude Cowork / Claude Code on the web with the trusted network policy is a
+Claude Cowork / Claude Code on the web with the **trusted** network policy is a
 supported runtime profile; see
 [the profile notes](../../docs/claude-code-routines.md#cowork-on-the-web--trusted-network-profile).
-Its egress goes through an HTTP(S) proxy, so the monitor fetcher runs in proxy
-mode (selected automatically from `HTTPS_PROXY`/`HTTP_PROXY`, honoring
-`NO_PROXY`). Every monitored host and redirect target must be on the owner's
-custom allowlist. Drive state handling in this skill is unchanged. Live
-compatibility of this profile is still unverified.
+Container egress goes through an HTTP(S) proxy, so the monitor fetcher runs in
+proxy mode (selected automatically from `HTTPS_PROXY`/`HTTP_PROXY`, honoring
+`NO_PROXY`). The trusted policy lets Python reach package registries (install
+`pypdf` from PyPI) but refuses monitored websites. Each refused target is
+returned by core `check` as `agent_fetch_required` with
+`reason: egress_denied`; `web-update-report` then reads it with the host's Web
+fetch tool and feeds it back through core `ingest`, persisting after each
+`ingest` like any other transition. No custom allowlist is required. Pass
+`--link-depth 0` in this profile (Python cannot read linked documents either),
+unless the user explicitly asks for link traversal and the hosts are allowed.
+Never change, disable, or work around the container's proxy or network policy.
+If the Web fetch tool is unavailable or refuses a URL, that target fails and
+its baseline is unchanged. Google Drive and Sheets access goes through the
+connectors, not the container network, so Drive state handling is unchanged.
+Live compatibility of this profile is still unverified.
 
 ## Deterministic local helpers
 
@@ -663,7 +674,7 @@ Do not convert the report to a Google Doc or create an additional presentation c
 - Multiple exact-filename report files exist: stop delivery and surface the ambiguity.
 - Snapshot conflict: discard only the conflicted pending transaction through the core API, persist that cleanup, then let a later check refetch it.
 - Manual review required: keep the transaction pending; other targets can still be monitored because core `check` skips only targets that already have pending reviews.
-- Core `agent_fetch_required`: invoke the core's main-agent Web fetch and `ingest` procedure, retaining original check IDs and limits; a failed fetch is a target error, not a materiality decision or an implicit successful check.
+- Core `agent_fetch_required` (`http_403` or `egress_denied`): invoke the core's main-agent Web fetch and `ingest` procedure, retaining original check IDs and limits; a failed fetch is a target error, not a materiality decision or an implicit successful check.
 - Transient web research failure: retry once before issuing an explicitly qualified fact-only section. Do not wait for a future run to enrich a revision that has already been finalized.
 
 Report connector failures separately from monitoring failures.

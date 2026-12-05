@@ -538,21 +538,40 @@ def test_check_batches_targets_and_contains_failures(
 
 
 @pytest.mark.parametrize(
-    ("status", "expected_action"),
-    [(403, "agent_fetch_required"), (429, "error")],
-    ids=["forbidden", "other-status"],
+    ("failure", "expected_reason"),
+    [
+        (
+            workspace.monitor.HTTPStatusError(
+                403, source_url="https://redirected.example/releases/current"
+            ),
+            "http_403",
+        ),
+        (
+            workspace.monitor.EgressDeniedError(
+                "proxy refused the tunnel: HTTP 403",
+                status=403,
+                source_url="https://redirected.example/releases/current",
+            ),
+            "egress_denied",
+        ),
+        (workspace.monitor.HTTPStatusError(429), None),
+        (
+            workspace.monitor.MonitorError("proxy refused the tunnel: HTTP 407"),
+            None,
+        ),
+    ],
+    ids=["forbidden", "egress-denied", "other-status", "other-proxy-failure"],
 )
-def test_check_routes_only_forbidden_to_agent_fetch(
+def test_check_routes_only_forbidden_or_egress_denied_to_agent_fetch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    status: int,
-    expected_action: str,
+    failure: Exception,
+    expected_reason: str | None,
 ) -> None:
     _write_targets(tmp_path / "targets.csv", "Example,https://example.com/,,true\n")
     monkeypatch.setattr(workspace, "_new_run_id", lambda: _RUN_ID)
-    final_url = "https://redirected.example/releases/current"
 
-    def forbidden(
+    def fail(
         _state: Path,
         _target: dict[str, object],
         _run_id: str,
@@ -561,28 +580,27 @@ def test_check_routes_only_forbidden_to_agent_fetch(
         max_links: int,
     ) -> dict[str, object]:
         del link_depth, max_links
-        raise workspace.monitor.HTTPStatusError(
-            status, source_url=final_url if status == 403 else ""
-        )
+        raise failure
 
-    monkeypatch.setattr(workspace, "_monitor_target", forbidden)
+    monkeypatch.setattr(workspace, "_monitor_target", fail)
     result = check(tmp_path, tmp_path / "targets.csv")
     outcome = cast("list[dict[str, object]]", result["targets"])[0]
 
-    assert outcome["action"] == expected_action
-    if status == 403:
+    if expected_reason is None:
+        assert outcome["action"] == "error"
+        assert outcome["error"] == str(failure)
+    else:
         assert outcome == {
             "action": "agent_fetch_required",
+            "reason": expected_reason,
             "run_id": _RUN_ID,
             "target_id": load_targets(tmp_path / "targets.csv")[0]["target_id"],
             "name": "Example",
-            "url": final_url,
+            "url": "https://redirected.example/releases/current",
             "status": 403,
             "link_depth": workspace._DEFAULT_LINK_DEPTH,
             "max_links": workspace._MAX_LINKS,
         }
-    else:
-        assert outcome["error"] == "fetch failed: HTTP 429"
 
 
 @pytest.mark.parametrize(

@@ -1998,10 +1998,15 @@ def check(
                 if compact and outcome.get("action") == "review"
                 else outcome
             )
-        except monitor.HTTPStatusError as exc:
+        except (monitor.HTTPStatusError, monitor.EgressDeniedError) as exc:
             if exc.status == _HTTP_FORBIDDEN:
                 outcomes.append({
                     "action": "agent_fetch_required",
+                    "reason": (
+                        "egress_denied"
+                        if isinstance(exc, monitor.EgressDeniedError)
+                        else "http_403"
+                    ),
                     "run_id": run_id,
                     "target_id": target["target_id"],
                     "name": target["name"],
@@ -2040,7 +2045,7 @@ def ingest_agent_fetch(
     link_depth: int = _DEFAULT_LINK_DEPTH,
     max_links: int = _MAX_LINKS,
 ) -> dict[str, object]:
-    """Ingest content fetched by the main agent after a static HTTP 403."""
+    """Ingest content fetched by the main agent after a 403 or egress denial."""
     _validate_link_options(link_depth, max_links)
     target_id = _validate_target_id(target_id)
     run_id = _validate_run_id(run_id)

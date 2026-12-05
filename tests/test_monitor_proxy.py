@@ -275,9 +275,14 @@ def test_redirect_to_host_refused_by_proxy_is_that_targets_fetch_error(
         _Response(301, headers={"Location": "https://blocked.example/"})
     ]
 
-    with pytest.raises(MonitorError, match=r"proxy refused the tunnel: HTTP 403"):
+    with pytest.raises(
+        monitor.EgressDeniedError, match=r"proxy refused the tunnel: HTTP 403"
+    ) as caught:
         fetch_document("https://example.com/", timeout=5.0, max_bytes=1024)
 
+    assert caught.value.status == 403
+    assert caught.value.source_url == "https://blocked.example/"
+    assert not isinstance(caught.value, monitor.HTTPStatusError)
     assert harness.sockets[1].sent.startswith(b"CONNECT blocked.example:443 ")
     assert harness.sockets[1].closed
     assert len(harness.connections) == 1
@@ -713,20 +718,23 @@ def test_webhook_check_runs_on_canonical_host_before_target_build(
         monitor._resolve_public_url(nested)
 
 
-def test_proxied_http_403_is_a_final_per_target_error(
+def test_proxied_http_403_is_reported_as_egress_denial(
     monkeypatch: pytest.MonkeyPatch, harness: _ProxyHarness
 ) -> None:
     _set_proxies(monkeypatch, HTTP_PROXY=_PROXY)
     _Connection.responses = [_Response(403)]
 
-    with pytest.raises(MonitorError, match="proxy refused the request") as caught:
+    with pytest.raises(
+        monitor.EgressDeniedError, match="proxy refused the request"
+    ) as caught:
         fetch_document("http://example.com/", timeout=5.0, max_bytes=1024)
 
+    assert caught.value.source_url == "http://example.com/"
     assert not isinstance(caught.value, monitor.HTTPStatusError)
     del harness
 
 
-def test_proxied_http_redirect_hop_403_is_final(
+def test_proxied_http_redirect_hop_403_is_egress_denial_of_that_hop(
     monkeypatch: pytest.MonkeyPatch, harness: _ProxyHarness
 ) -> None:
     _set_proxies(monkeypatch, HTTP_PROXY=_PROXY)
@@ -735,9 +743,10 @@ def test_proxied_http_redirect_hop_403_is_final(
         _Response(403),
     ]
 
-    with pytest.raises(MonitorError, match="proxy refused") as caught:
+    with pytest.raises(monitor.EgressDeniedError, match="proxy refused") as caught:
         fetch_document("http://example.com/", timeout=5.0, max_bytes=1024)
 
+    assert caught.value.source_url == "http://blocked.example/"
     assert not isinstance(caught.value, monitor.HTTPStatusError)
     del harness
 
@@ -811,3 +820,27 @@ def test_unicode_no_proxy_entry_bypasses_proxy_for_plain_http(
 
     assert target.proxy is None
     assert harness.resolved == ["xn--bcher-kva.example"]
+
+
+@pytest.mark.parametrize(
+    ("status", "denied"), [(403, True), (407, False), (502, False)]
+)
+def test_only_connect_403_is_an_egress_denial(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: _ProxyHarness,
+    status: int,
+    denied: bool,
+) -> None:
+    _set_proxies(monkeypatch, HTTPS_PROXY=_PROXY)
+    harness.replies = [f"HTTP/1.1 {status} No\r\nContent-Length: 0\r\n\r\n".encode()]
+
+    with pytest.raises(
+        MonitorError, match=rf"proxy refused the tunnel: HTTP {status}"
+    ) as caught:
+        fetch_document("https://example.com/", timeout=5.0, max_bytes=1024)
+
+    assert isinstance(caught.value, monitor.EgressDeniedError) is denied
+    if denied:
+        assert isinstance(caught.value, monitor.EgressDeniedError)
+        assert caught.value.source_url == "https://example.com/"
+    assert harness.sockets[0].closed
