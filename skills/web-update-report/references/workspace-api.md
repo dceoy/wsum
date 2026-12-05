@@ -173,7 +173,7 @@ For each `agent_fetch_required` handle:
    ]
    ```
 
-   `source_url` and `links` are optional. Record a failed or refused fetch as an `error` entry rather than omitting it. Re-run the same `ingest` command with the same page files and the extended manifest. Repeat while `agent_links_required` lists further URLs (nested links at greater depth). Each round is bounded by `max_links` and the linked-document byte limits; failed entries mark link evidence incomplete.
+   `source_url` and `links` are optional; when deeper traversal is allowed (`link_depth` greater than the link's depth), a `text/plain` entry without `links` marks link evidence incomplete, as for the page itself. Record a failed or refused fetch as an `error` entry rather than omitting it. Re-run the same `ingest` command with the same page files and the extended manifest. Repeat while `agent_links_required` lists further URLs (nested links at greater depth). Each round is bounded by `max_links` and the linked-document byte limits; failed entries mark link evidence incomplete.
 
 `ingest` reuses normal normalization, diffing, snapshot promotion, pending-review creation, and linked-document bounds; its source URLs are validated without network access (scheme, credentials, fragments, and non-public IP literals are rejected). The configured target remains the workspace identity. Remove every scratch file after the final `ingest`. If Web fetch fails for the page itself, report the target failure and leave its baseline unchanged. Never use search-result snippets as the document body.
 

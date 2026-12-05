@@ -1072,6 +1072,14 @@ def _follow_added_links(  # ruff: ignore[too-many-locals, too-many-statements]
                 document, text = _agent_linked_document(
                     url, supplied, max_bytes=byte_limit, links=child_links
                 )
+                # Extracted text carries no links of its own: without a link
+                # list, deeper traversal from this document was not possible.
+                incomplete = incomplete or (
+                    child_links is not None
+                    and "links" not in supplied
+                    and str(supplied["content_type"]).split(";", 1)[0].strip().lower()
+                    in {"", "text/plain"}
+                )
             bounded = monitor._utf8_prefix(  # pyright: ignore[reportPrivateUsage]
                 text, min(review_bytes, _MAX_LINK_TEXT_BYTES)
             )

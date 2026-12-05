@@ -6220,3 +6220,56 @@ def test_agent_linked_documents_manifest_is_validated(
             input_path=page,
             linked_documents_path=manifest,
         )
+
+
+@pytest.mark.parametrize(
+    ("entry_extra", "expected_incomplete"),
+    [({}, True), ({"links": "links"}, False)],
+    ids=["text-without-link-list", "text-with-link-list"],
+)
+def test_agent_text_linked_document_without_links_blocks_deeper_completeness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_extra: dict[str, str],
+    expected_incomplete: bool,
+) -> None:
+    targets = tmp_path / "targets.csv"
+    _write_targets(targets, "Example,https://example.com/,,true\n")
+    target_id = str(load_targets(targets)[0]["target_id"])
+    monkeypatch.setattr(workspace.monitor, "fetch_document", _no_python_fetch)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    child = "https://example.com/release"
+    (scratch / "child.txt").write_text("Release notes\n", encoding="utf-8")
+    (scratch / "child-links.json").write_text("[]", encoding="utf-8")
+    entry = {
+        "url": child,
+        "input": str(scratch / "child.txt"),
+        "content_type": "text/plain; charset=utf-8",
+    }
+    if entry_extra:
+        entry["links"] = str(scratch / "child-links.json")
+    manifest = scratch / "manifest.json"
+
+    def ingest(page: str, links: list[str], entries: list[object]) -> str:
+        (scratch / "page.txt").write_text(page, encoding="utf-8")
+        (scratch / "links.json").write_text(json.dumps(links), encoding="utf-8")
+        manifest.write_text(json.dumps(entries), encoding="utf-8")
+        return str(
+            workspace.ingest_agent_fetch(
+                tmp_path,
+                targets,
+                target_id=target_id,
+                run_id=_RUN_ID,
+                input_path=scratch / "page.txt",
+                links_path=scratch / "links.json",
+                link_depth=2,
+                linked_documents_path=manifest,
+            )["action"]
+        )
+
+    assert ingest("Releases\n", [], []) == "baseline_created"
+    assert ingest("Releases\nNew\n", [child], [entry]) == "review"
+    pending = workspace.pending_reviews(tmp_path, targets=targets, target_id=target_id)
+    reviews = cast("list[dict[str, Any]]", pending["reviews"])
+    assert reviews[0]["link_review"]["incomplete"] is expected_incomplete
