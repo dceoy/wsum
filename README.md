@@ -1,6 +1,6 @@
 # wsum
 
-Local-first Agent Skills for monitoring public web pages, PDFs, and feeds, researching meaningful changes, and producing cited Markdown reports. **Python handles fetching and durable state; the AI agent handles materiality decisions and research.** Google Workspace delivery is optional.
+Local-first Agent Skills for monitoring public web pages, PDFs, and feeds, researching meaningful changes, and producing cited Markdown reports. **The AI agent fetches pages with its Web fetch tool and handles materiality decisions and research; Python handles normalization, diffing, and durable state without network access.** Google Workspace delivery is optional.
 
 ## Choose an entrypoint
 
@@ -124,4 +124,4 @@ uv run pytest
 
 [CI](.github/workflows/ci.yml) runs tests, linting, security checks, and validation of both canonical Agent Skills with [`skills-ref`](https://github.com/agentskills/agentskills/tree/main/skills-ref).
 
-Keep operational targets CSVs, downloaded content, `output/`, `internal/`, and credentials out of Git. Browser-rendered sources require separately controlled public-network egress; static-fetch failures must not silently trigger a browser.
+Keep operational targets CSVs, downloaded content, `output/`, `internal/`, and credentials out of Git. Browser-rendered sources require separately controlled public-network egress; Web fetch failures must not silently trigger a browser.

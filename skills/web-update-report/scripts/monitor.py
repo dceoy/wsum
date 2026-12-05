@@ -259,6 +259,23 @@ class HTTPStatusError(MonitorError):
         super().__init__(f"fetch failed: HTTP {status}")
 
 
+class EgressDeniedError(MonitorError):
+    """The runtime's egress proxy refused to reach a target host (policy denial).
+
+    Raised only in proxy mode for a ``403`` from the forward proxy itself, which
+    is how a trusted-network or allowlist policy reports a host it does not
+    allow. It is deliberately not an :class:`HTTPStatusError`: the origin never
+    answered. ``source_url`` is the refused hop (a redirect target if redirects
+    preceded the denial).
+    """
+
+    def __init__(self, message: str, *, status: int, source_url: str = "") -> None:
+        """Create an error for one proxy-refused hop."""
+        self.status = status
+        self.source_url = source_url
+        super().__init__(message)
+
+
 @dataclass(frozen=True, slots=True)
 class Document:
     """Fetched or local document bytes plus source metadata."""
@@ -758,7 +775,24 @@ def _query_has_credentials(query: str, *, depth: int) -> bool:
 
 
 def _resolve_public_url(url: str, *, deadline: float | None = None) -> _ResolvedTarget:
-    """Validate a URL and return the exact public addresses for one request."""
+    """Validate one URL and resolve it for a request (or defer to the proxy)."""
+    scheme, host, port = _validated_url_parts(url)
+    return _build_target(url, scheme, host, port, deadline)
+
+
+def validate_source_url_offline(url: str) -> None:
+    """Validate a caller-supplied source URL without any network access.
+
+    Used for content fetched by the host agent: every URL check of a fetch
+    applies, and IP-literal hosts must be public, but hostnames are not
+    resolved because this process never connects to the source.
+    """
+    _scheme, host, _port = _validated_url_parts(url)
+    _reject_non_public_literal(_encode_host(host).rstrip("."))
+
+
+def _validated_url_parts(url: str) -> tuple[str, str, int]:
+    """Apply the URL safety checks shared by fetching and offline validation."""
     try:
         parsed = urlsplit(url)
         scheme = parsed.scheme.lower()
@@ -783,7 +817,19 @@ def _resolve_public_url(url: str, *, deadline: float | None = None) -> _Resolved
     if port == 0:
         raise MonitorError("source port must not be zero")
     port = port if port is not None else (443 if scheme == "https" else 80)
-    return _build_target(url, scheme, host, port, deadline)
+    return scheme, host, port
+
+
+def _encode_host(host: str) -> str:
+    """Return the IDNA-encoded ASCII host, keeping any trailing root dot."""
+    try:
+        encoded = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise MonitorError("source host cannot be encoded") from None
+    # IDNA (NFKC) folds fullwidth percent signs into ASCII "%", so re-check.
+    if "%" in encoded:
+        raise MonitorError("source host must not contain percent escapes")
+    return encoded
 
 
 def _build_target(
@@ -793,13 +839,7 @@ def _build_target(
     # Normalize once so every check and the proxy CONNECT target see the same
     # ASCII host: IDNA maps fullwidth digits/dots to ASCII, and a trailing dot
     # must not hide an IP literal.
-    try:
-        encoded = host.encode("idna").decode("ascii")
-    except UnicodeError:
-        raise MonitorError("source host cannot be encoded") from None
-    # IDNA (NFKC) folds fullwidth percent signs into ASCII "%", so re-check.
-    if "%" in encoded:
-        raise MonitorError("source host must not contain percent escapes")
+    encoded = _encode_host(host)
     host = encoded.rstrip(".")
     proxy = _proxy_for_target(scheme, host)
     if proxy is None:
@@ -1079,6 +1119,10 @@ def _establish_tunnel(
         response.close()
     if not 200 <= response.status < 300:
         message = f"proxy refused the tunnel: HTTP {response.status}"
+        if response.status == _HTTP_FORBIDDEN:
+            raise EgressDeniedError(
+                message, status=response.status, source_url=target.url
+            )
         raise MonitorError(message)
 
 
@@ -1317,9 +1361,13 @@ def _fetch_once(
         if redirected is not None:
             return redirected
         if response.status == _HTTP_FORBIDDEN and _is_proxied_http(target):
-            # A forward proxy's denial of a plain-HTTP target is final for that
-            # target; it must not trigger the agent-fetch fallback.
-            raise MonitorError("proxy refused the request: HTTP 403")
+            # A forward proxy's 403 for a plain-HTTP target cannot be told apart
+            # from an origin 403; both are reported as an egress denial.
+            raise EgressDeniedError(
+                "proxy refused the request: HTTP 403",
+                status=_HTTP_FORBIDDEN,
+                source_url=target.url,
+            )
         declared_length = _validate_response(response, max_bytes, source_url=target.url)
         body = _read_response_limited(
             response,
@@ -1371,10 +1419,15 @@ def read_document(
     max_bytes: int,
     deadline: float | None = None,
 ) -> Document:
-    """Read a local document supplied by the caller."""
+    """Read a local document supplied by the caller.
+
+    The source URL is validated offline: this process does not connect to it.
+    """
     body = _read_regular_file_limited(path, max_bytes, "--input")
     if source_url:
-        _resolve_public_url(source_url, deadline=deadline)
+        validate_source_url_offline(source_url)
+        if deadline is not None:
+            _remaining(deadline)
     inferred, charset = _parse_content_type(content_type or _guess_content_type(path))
     return Document(body, source_url or path.resolve().as_uri(), inferred, charset)
 

@@ -1543,21 +1543,19 @@ def test_read_document_rejects_unsafe_source_url(
         )
 
 
-def test_run_applies_timeout_to_input_source_url_validation(
+def test_input_source_url_is_validated_without_network_access(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "page.html"
     source.write_text("<p>hello</p>")
-    deadlines: list[float | None] = []
 
-    def resolve_addresses(
-        _host: str, _port: int, deadline: float | None, **_kw: object
-    ) -> tuple[str, ...]:
-        deadlines.append(deadline)
-        message = "DNS resolution exceeded the fetch deadline"
-        raise TimeoutError(message)
+    def no_network(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        message = "agent-supplied input must not trigger DNS resolution"
+        raise AssertionError(message)
 
-    monkeypatch.setattr(monitor, "_resolve_addresses", resolve_addresses)
+    monkeypatch.setattr(monitor, "_resolve_addresses", no_network)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
     args = Namespace(
         url=None,
         input=source,
@@ -1565,15 +1563,25 @@ def test_run_applies_timeout_to_input_source_url_validation(
         content_type="text/html",
         previous=None,
         output=None,
-        timeout=0.1,
+        timeout=1.0,
         max_bytes=1024,
         max_diff_lines=20,
     )
 
-    with pytest.raises(TimeoutError, match="DNS resolution"):
-        run(args)
-    assert deadlines
-    assert deadlines[0] is not None
+    assert run(args)["source_url"] == "https://example.com/"
+    for rejected in ("https://127.0.0.1/", "https://a%41.example/"):
+        with pytest.raises(MonitorError):
+            monitor.validate_source_url_offline(rejected)
+    with pytest.raises(MonitorError, match="cannot be encoded"):
+        monitor.validate_source_url_offline("https://" + "a" * 64 + ".example/")
+    with pytest.raises(TimeoutError, match="deadline"):
+        monitor.read_document(
+            source,
+            source_url="https://example.com/",
+            content_type="text/html",
+            max_bytes=1024,
+            deadline=0.0,
+        )
 
 
 def test_read_document_bounds_input_before_retaining_it(tmp_path: Path) -> None:
