@@ -2,7 +2,7 @@
 name: web-update-report-gws
 description: Wrap web-update-report with CSV/Spreadsheet input projection, verified Google Drive workspace persistence and report delivery, and optional single-source Google Docs/Markdown context.
 license: MIT
-compatibility: Requires the installed web-update-report skill, scratch storage, Google Sheets reads for Spreadsheet inputs, and Google Drive read/write for reports and workspace text files. When a context source is supplied, full authenticated Docs/Drive reads are required.
+compatibility: Requires the installed web-update-report skill, the host agent's Web fetch tool, scratch storage, Google Sheets reads for Spreadsheet inputs, and Google Drive read/write for reports and workspace text files. When a context source is supplied, full authenticated Docs/Drive reads are required.
 ---
 
 # Google Workspace Web Update Report Wrapper
@@ -115,7 +115,7 @@ The Drive workspaces folder retains three verified manifests and their text payl
 Call `web-update-report-gws` once per run. Resolve the installed `web-update-report` skill before starting; read its instructions. Follow this resumable sequence:
 
 1. Resolve and validate optional common context before any workspace mutation. Restore and validate the immutable Drive folder binding, newest verified text snapshot, and delivery ledger; initialize only for a genuinely fresh output folder. Acquire and validate the current selected CSV/Spreadsheet, projecting it to `internal/gws/targets.csv`. Persist initialization/projection before invoking local monitoring; never use an old projection when current input fails.
-2. **Invoke `web-update-report`**, supplying the restored `WORKSPACE`, validated `TARGETS_CSV`, complete internally resolved context if present, output language/instructions, and the **required synchronous persistence handoff** below. It reconciles/resumes pending reviews, checks targets, recovers website HTTP 403 through core ingest, judges materiality, researches material updates, and finalizes once per URL. Follow that skill rather than running a parallel monitoring loop here.
+2. **Invoke `web-update-report`**, supplying the restored `WORKSPACE`, validated `TARGETS_CSV`, complete internally resolved context if present, output language/instructions, and the **required synchronous persistence handoff** below. It reconciles/resumes pending reviews, checks targets (`check --agent-fetch`), reads every monitored page and linked document with the agent's Web fetch tool and records it through core `ingest`, judges materiality, researches material updates, and finalizes once per URL. Follow that skill rather than running a parallel monitoring loop here.
 3. **Persist during the invocation.** After every core `pending` (list/detail), `check`, `ingest`, `discard`, and `finalize`, receive control and run **Persist JSON state and immutable content-addressed objects** below. The `next-generation` preflight verifies the current Drive identity and compares the workspace with its committed manifest; skip only an unchanged generation. Acknowledge changes only after the new snapshot verifies. Even pending inspection can recover writes; check error returns too. Stop orchestration and delivery on any persistence error.
 4. **Verify completion independently.** After the local workflow returns, refresh public pending state with the current targets projection and persist this command's possible recovery writes through the same handoff. Defer any report whose run ID remains pending; any `blocked` recovery entry with unknown run ID defers all delivery. Local completion does not establish Drive durability.
 5. **Publish completed runs only.** Enumerate canonical `output/report/<run-id>.md` files, including undelivered historical runs, and follow the exact-name lookup, read-back verification, and delivery ledger procedure below. Persist after recording delivery. Do not enrich, edit, or overwrite a previously delivered canonical report because later research becomes available.
@@ -125,8 +125,9 @@ The handoff is an agent-level procedure, not a new helper option or background j
 ## Claude Code Routines
 
 The entrypoint uses the installed `web-update-report` skill, Python >=3.11 with
-`pypdf`, scratch storage, the selected Google Drive resources and (for
-Spreadsheet targets) Sheets cell-value reads. Resolve tools as needed rather
+`pypdf`, scratch storage, the host agent's Web fetch tool for monitored pages,
+the selected Google Drive resources and (for Spreadsheet targets) Sheets
+cell-value reads. Resolve tools as needed rather
 than enumerating them in a mandatory preflight.
 
 Use the connector for direct file IDs, folder listing, snapshot storage and
@@ -134,8 +135,8 @@ Markdown delivery. Do not substitute a Google Drive text preview for binary
 CSV contents or Sheets range values. If an actual operation is unavailable,
 stop with its error; never initialize an empty baseline in place of a failed
 restore. Egress restrictions are never a reason to reroute Google connector
-operations or to bypass the container's network policy; only monitored-target
-reads use the documented main-agent Web fetch fallback.
+operations or to bypass the container's network policy; monitored pages are
+read only with the main agent's Web fetch tool.
 
 Run only one Routine per workspace at a time; timestamps are not a lock.
 A manual first run and cross-session restore test are recommended before
@@ -146,20 +147,18 @@ scheduling. See [the Routines guide](../../docs/claude-code-routines.md).
 Claude Cowork / Claude Code on the web with the **trusted** network policy is a
 supported runtime profile; see
 [the profile notes](../../docs/claude-code-routines.md#cowork-on-the-web--trusted-network-profile).
-Container egress goes through an HTTP(S) proxy, so the monitor fetcher runs in
-proxy mode (selected automatically from `HTTPS_PROXY`/`HTTP_PROXY`, honoring
-`NO_PROXY`). The trusted policy lets Python reach package registries (install
-`pypdf` from PyPI) but refuses monitored websites. Each refused target is
-returned by core `check` as `agent_fetch_required` with
-`reason: egress_denied`; `web-update-report` then reads it with the host's Web
-fetch tool and feeds it back through core `ingest`, persisting after each
-`ingest` like any other transition. No custom allowlist is required. Pass
-`--link-depth 0` in this profile (Python cannot read linked documents either),
-unless the user explicitly asks for link traversal and the hosts are allowed.
-Never change, disable, or work around the container's proxy or network policy.
-If the Web fetch tool is unavailable or refuses a URL, that target fails and
-its baseline is unchanged. Google Drive and Sheets access goes through the
-connectors, not the container network, so Drive state handling is unchanged.
+The trusted policy lets the container reach package registries (install
+`pypdf` from PyPI) but not monitored websites. That needs no special handling:
+the skills never fetch web content from Python or other scripts.
+`web-update-report` runs core `check --agent-fetch`, reads every target and
+linked document with the host's Web fetch tool, and records each through core
+`ingest`; this wrapper persists after every `check` and `ingest` (including
+`agent_links_required` rounds) like any other transition. No custom allowlist
+or link-depth change is required. Never change, disable, or work around the
+container's proxy or network policy. If the Web fetch tool is unavailable or
+refuses a URL, that target (or linked document) fails and its baseline is
+unchanged. Google Drive and Sheets access goes through the connectors, not the
+container network, so Drive state handling is unchanged.
 Live compatibility of this profile is still unverified.
 
 ## Deterministic local helpers
@@ -607,7 +606,7 @@ After restore, ledger validation, current targets projection, and verified persi
 - Requested report language and run-level traversal limits, if supplied.
 - The required synchronous persistence handoff from **Required orchestration**.
 
-The local orchestrator owns pending reconciliation, current enabled-interest replacement, HTTP 403 fetch/ingest recovery, materiality, bounded research and fact-only fallback, finalization, and conflict/manual-review handling. Persist its core calls before allowing it to continue. The local skill's standalone mode must not be used to bypass this handoff.
+The local orchestrator owns pending reconciliation, current enabled-interest replacement, Web fetch and `ingest` of every target, materiality, bounded research and fact-only fallback, finalization, and conflict/manual-review handling. Persist its core calls before allowing it to continue. The local skill's standalone mode must not be used to bypass this handoff.
 
 Use restored `output/` and `internal/` directly. Keep canonical reports only at `output/report/<run-id>.md`, and `internal/gws/delivery.json` as the only delivery state. Do not stage a second report queue. Missing/invalid current projection stops the workflow before pending reconciliation, fetching, or finalization, even if a cached CSV remains.
 
@@ -674,7 +673,7 @@ Do not convert the report to a Google Doc or create an additional presentation c
 - Multiple exact-filename report files exist: stop delivery and surface the ambiguity.
 - Snapshot conflict: discard only the conflicted pending transaction through the core API, persist that cleanup, then let a later check refetch it.
 - Manual review required: keep the transaction pending; other targets can still be monitored because core `check` skips only targets that already have pending reviews.
-- Core `agent_fetch_required` (`http_403` or `egress_denied`): invoke the core's main-agent Web fetch and `ingest` procedure, retaining original check IDs and limits; a failed fetch is a target error, not a materiality decision or an implicit successful check.
+- Core `agent_fetch_required` / `agent_links_required`: invoke the core's main-agent Web fetch and `ingest` procedure, retaining original check IDs and limits; a failed fetch is a target error, not a materiality decision or an implicit successful check.
 - Transient web research failure: retry once before issuing an explicitly qualified fact-only section. Do not wait for a future run to enrich a revision that has already been finalized.
 
 Report connector failures separately from monitoring failures.
