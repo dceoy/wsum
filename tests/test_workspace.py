@@ -6084,7 +6084,7 @@ def test_check_agent_fetch_hands_every_due_target_to_the_agent(
     ]
 
 
-def test_agent_mode_ingest_collects_linked_documents_from_the_agent(
+def test_agent_mode_ingest_collects_linked_documents_from_the_agent(  # ruff: ignore[too-many-locals]
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     targets = tmp_path / "targets.csv"
@@ -6116,11 +6116,13 @@ def test_agent_mode_ingest_collects_linked_documents_from_the_agent(
 
     child = "https://example.com/release"
     broken = "https://example.com/broken"
+    gone = "https://example.com/gone"
     page = "Releases\nNew release\n"
-    first = ingest(page, [child, broken], [])
+    links = [child, broken, gone]
+    first = ingest(page, links, [])
     assert first == {
         "action": "agent_links_required",
-        "urls": [broken, child],
+        "urls": [broken, gone, child],
         "run_id": _RUN_ID,
         "target_id": target_id,
         "name": "Example",
@@ -6136,8 +6138,15 @@ def test_agent_mode_ingest_collects_linked_documents_from_the_agent(
         "content_type": "text/plain",
         "links": str(write("child-links.json", [nested])),
     }
-    broken_entry = {"url": broken, "error": "HTTP 404"}
-    second = ingest(page, [child, broken], [child_entry, broken_entry])
+    broken_entry = {
+        "url": broken,
+        "input": str(write("broken.txt", "Signed\n")),
+        "content_type": "text/plain",
+        "source_url": "https://cdn.example.com/a?token=abc",
+    }
+    gone_entry = {"url": gone, "error": "HTTP 404"}
+    entries = [child_entry, broken_entry, gone_entry]
+    second = ingest(page, links, entries)
     assert second["action"] == "agent_links_required"
     assert second["urls"] == [nested]
 
@@ -6147,13 +6156,14 @@ def test_agent_mode_ingest_collects_linked_documents_from_the_agent(
         "content_type": "text/plain",
         "source_url": nested,
     }
-    review = ingest(page, [child, broken], [child_entry, broken_entry, nested_entry])
+    review = ingest(page, links, [*entries, nested_entry])
     assert review["action"] == "review"
     pending = workspace.pending_reviews(tmp_path, targets=targets, target_id=target_id)
     reviews = cast("list[dict[str, Any]]", pending["reviews"])
     assert reviews[0]["link_review"] == {
         "documents": [
-            {"url": broken, "error": "agent fetch failed: HTTP 404"},
+            {"url": broken, "error": "url must not contain credentials"},
+            {"url": gone, "error": "agent fetch failed: HTTP 404"},
             {
                 "url": child,
                 "source_url": child,

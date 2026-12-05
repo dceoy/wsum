@@ -1167,7 +1167,11 @@ def _agent_linked_document(
     if "error" in supplied:
         message = f"agent fetch failed: {supplied['error']}"[:_MAX_AGENT_ERROR_CHARS]
         raise monitor.MonitorError(message)
-    source_url = _validate_url(str(supplied.get("source_url", url)))
+    try:
+        source_url = _validate_url(str(supplied.get("source_url", url)))
+    except WorkspaceError as exc:
+        # A rejected agent-supplied URL fails only this linked document.
+        raise monitor.MonitorError(str(exc)) from exc
     document = monitor.read_document(
         Path(str(supplied["input"])),
         source_url=source_url,
