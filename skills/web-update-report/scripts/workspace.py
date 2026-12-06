@@ -64,6 +64,9 @@ _MAX_LINK_TOTAL_BYTES = 10 * 1024 * 1024
 _MAX_LINK_TEXT_BYTES = 8192
 _MAX_LINK_REVIEW_BYTES = 65_536
 _LINK_TIMEOUT = 60.0
+_MAX_AGENT_MANIFEST_BYTES = 1024 * 1024
+_MAX_AGENT_MANIFEST_ENTRIES = 500
+_MAX_AGENT_ERROR_CHARS = 500
 _HTTP_FORBIDDEN = 403
 _NAVIGATION_HASH_RE = re.compile(
     r"^\[(?:a|area|link):(?:href|url):sha256:([a-f0-9]{64})\]$", re.MULTILINE
@@ -923,6 +926,7 @@ def _monitor_target_from_source(
     link_depth: int = _DEFAULT_LINK_DEPTH,
     max_links: int = _MAX_LINKS,
     link_evidence_incomplete: bool = False,
+    agent_documents: Mapping[str, Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     """Run one target through the normal transaction flow from any safe source."""
     target_id = _validate_target_id(target["target_id"])
@@ -959,10 +963,15 @@ def _monitor_target_from_source(
                     source_url=str(target["url"]),
                     link_depth=link_depth,
                     max_links=max_links,
+                    agent_documents=agent_documents,
                 )
                 if has_links
                 else {"documents": [], "omitted": 0, "incomplete": False}
             )
+            missing = link_review.pop("missing", None)
+            if missing:
+                # Nothing is recorded until the agent supplies every needed URL.
+                return {"action": "agent_links_required", "urls": missing}
             if link_evidence_incomplete:
                 link_review["incomplete"] = True
             result["link_review"] = link_review
@@ -1006,8 +1015,13 @@ def _follow_added_links(  # ruff: ignore[too-many-locals, too-many-statements]
     source_url: str = "",
     link_depth: int = _DEFAULT_LINK_DEPTH,
     max_links: int = _MAX_LINKS,
+    agent_documents: Mapping[str, Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Fetch newly added navigation links breadth-first within shared budgets."""
+    """Fetch newly added navigation links breadth-first within shared budgets.
+
+    With ``agent_documents`` nothing is fetched: documents come from the host
+    agent's manifest, and URLs it does not cover are returned as ``missing``.
+    """
     _validate_link_options(link_depth, max_links)
     if link_depth == 0:
         return {"documents": [], "omitted": 0, "incomplete": False}
@@ -1032,6 +1046,7 @@ def _follow_added_links(  # ruff: ignore[too-many-locals, too-many-statements]
     remaining_bytes = _MAX_LINK_TOTAL_BYTES
     review_bytes = _MAX_LINK_REVIEW_BYTES
     index = 0
+    missing: list[str] = []
     while index < len(queue):
         remaining_time = deadline - monotonic()
         if remaining_time <= 0 or remaining_bytes <= 0 or review_bytes <= 0:
@@ -1042,12 +1057,29 @@ def _follow_added_links(  # ruff: ignore[too-many-locals, too-many-statements]
         index += 1
         entry: dict[str, object] = {"url": url}
         byte_limit = min(remaining_bytes, _MAX_LINK_BYTES)
+        supplied = None if agent_documents is None else agent_documents.get(url)
+        if agent_documents is not None and supplied is None:
+            missing.append(url)
+            continue
         try:
-            document = monitor.fetch_document(
-                url, timeout=min(remaining_time, 30.0), max_bytes=byte_limit
-            )
             child_links = monitor.LinkCollection() if depth < link_depth else None
-            text = _linked_document_text(document, links=child_links)
+            if supplied is None:
+                document = monitor.fetch_document(
+                    url, timeout=min(remaining_time, 30.0), max_bytes=byte_limit
+                )
+                text = _linked_document_text(document, links=child_links)
+            else:
+                document, text = _agent_linked_document(
+                    url, supplied, max_bytes=byte_limit, links=child_links
+                )
+                # Extracted text carries no links of its own: without a link
+                # list, deeper traversal from this document was not possible.
+                incomplete = incomplete or (
+                    child_links is not None
+                    and "links" not in supplied
+                    and str(supplied["content_type"]).split(";", 1)[0].strip().lower()
+                    in {"", "text/plain"}
+                )
             bounded = monitor._utf8_prefix(  # pyright: ignore[reportPrivateUsage]
                 text, min(review_bytes, _MAX_LINK_TEXT_BYTES)
             )
@@ -1083,7 +1115,84 @@ def _follow_added_links(  # ruff: ignore[too-many-locals, too-many-statements]
         # Reserve the full allowance for failed requests, actual bytes on success.
         remaining_bytes -= byte_limit
         documents.append(entry)
-    return {"documents": documents, "omitted": omitted, "incomplete": incomplete}
+    review: dict[str, object] = {
+        "documents": documents,
+        "omitted": omitted,
+        "incomplete": incomplete,
+    }
+    if missing:
+        review["missing"] = missing
+    return review
+
+
+def _read_agent_linked_documents(path: Path) -> dict[str, dict[str, object]]:
+    """Read the host agent's manifest of linked documents it fetched.
+
+    The manifest is a JSON array of ``{"url", "input", "content_type"}``
+    objects (optionally with ``source_url`` and a ``links`` JSON-array path)
+    or ``{"url", "error"}`` objects for URLs the agent could not fetch.
+    """
+    try:
+        data = monitor._read_regular_file_limited(  # pyright: ignore[reportPrivateUsage]
+            path, _MAX_AGENT_MANIFEST_BYTES, "--linked-documents"
+        )
+        with _integer_text_limit():
+            value = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WorkspaceError("--linked-documents must be a UTF-8 JSON array") from exc
+    if not isinstance(value, list) or len(cast("list[object]", value)) > (
+        _MAX_AGENT_MANIFEST_ENTRIES
+    ):
+        raise WorkspaceError("--linked-documents must be a JSON array of entries")
+    documents: dict[str, dict[str, object]] = {}
+    for raw in cast("list[object]", value):
+        if not isinstance(raw, dict):
+            raise WorkspaceError("--linked-documents entry is invalid")
+        entry = cast("dict[str, object]", raw)
+        keys = set(entry)
+        if not (
+            keys == {"url", "error"}
+            or {"url", "input", "content_type"}
+            <= keys
+            <= {"url", "input", "content_type", "source_url", "links"}
+        ) or not all(isinstance(item, str) for item in entry.values()):
+            raise WorkspaceError("--linked-documents entry is invalid")
+        url = _validate_url(str(entry["url"]))
+        if url in documents:
+            raise WorkspaceError("--linked-documents repeats a URL")
+        documents[url] = entry
+    return documents
+
+
+def _agent_linked_document(
+    url: str,
+    supplied: Mapping[str, object],
+    *,
+    max_bytes: int,
+    links: monitor.LinkCollection | None,
+) -> tuple[monitor.Document, str]:
+    """Read one agent-fetched linked document and its optional link list."""
+    if "error" in supplied:
+        message = f"agent fetch failed: {supplied['error']}"[:_MAX_AGENT_ERROR_CHARS]
+        raise monitor.MonitorError(message)
+    try:
+        source_url = _validate_url(str(supplied.get("source_url", url)))
+    except WorkspaceError as exc:
+        # A rejected agent-supplied URL fails only this linked document.
+        raise monitor.MonitorError(str(exc)) from exc
+    document = monitor.read_document(
+        Path(str(supplied["input"])),
+        source_url=source_url,
+        content_type=str(supplied["content_type"]),
+        max_bytes=max_bytes,
+    )
+    text = _linked_document_text(document, links=links)
+    if links is not None and "links" in supplied:
+        for destination in monitor._read_navigation_links(  # pyright: ignore[reportPrivateUsage]
+            Path(str(supplied["links"]))
+        ):
+            monitor._collect_link(links, destination)  # pyright: ignore[reportPrivateUsage]
+    return document, text
 
 
 def _linked_document_text(
@@ -1947,8 +2056,14 @@ def check(
     compact: bool = False,
     link_depth: int = _DEFAULT_LINK_DEPTH,
     max_links: int = _MAX_LINKS,
+    agent_fetch: bool = False,
 ) -> dict[str, object]:
-    """Check targets without refetching any target that already has a review."""
+    """Check targets without refetching any target that already has a review.
+
+    With ``agent_fetch`` this process fetches nothing: every due target is
+    returned as an ``agent_fetch_required`` handle for the host agent's Web
+    fetch tool, whose result is fed back through :func:`ingest_agent_fetch`.
+    """
     _validate_link_options(link_depth, max_links)
     root = _workspace(workspace)
     configured_targets = load_targets(targets)
@@ -1981,6 +2096,18 @@ def check(
                 "name": target["name"],
             })
             continue
+        if agent_fetch:
+            outcomes.append({
+                "action": "agent_fetch_required",
+                "reason": "agent_fetch",
+                "run_id": run_id,
+                "target_id": target["target_id"],
+                "name": target["name"],
+                "url": target["url"],
+                "link_depth": link_depth,
+                "max_links": max_links,
+            })
+            continue
         try:
             outcome = _monitor_target(
                 state,
@@ -1998,10 +2125,15 @@ def check(
                 if compact and outcome.get("action") == "review"
                 else outcome
             )
-        except monitor.HTTPStatusError as exc:
+        except (monitor.HTTPStatusError, monitor.EgressDeniedError) as exc:
             if exc.status == _HTTP_FORBIDDEN:
                 outcomes.append({
                     "action": "agent_fetch_required",
+                    "reason": (
+                        "egress_denied"
+                        if isinstance(exc, monitor.EgressDeniedError)
+                        else "http_403"
+                    ),
                     "run_id": run_id,
                     "target_id": target["target_id"],
                     "name": target["name"],
@@ -2027,7 +2159,7 @@ def check(
     return {"run_id": run_id, "targets": outcomes}
 
 
-def ingest_agent_fetch(
+def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
     workspace: str | Path,
     targets: str | Path,
     *,
@@ -2039,8 +2171,16 @@ def ingest_agent_fetch(
     links_path: str | Path | None = None,
     link_depth: int = _DEFAULT_LINK_DEPTH,
     max_links: int = _MAX_LINKS,
+    linked_documents_path: str | Path | None = None,
 ) -> dict[str, object]:
-    """Ingest content fetched by the main agent after a static HTTP 403."""
+    """Ingest content fetched by the main agent.
+
+    With ``linked_documents_path`` (agent mode; use an empty JSON array on the
+    first call), newly added linked documents are read from the agent's
+    manifest instead of being fetched. If the manifest lacks any URL the
+    traversal needs, nothing is recorded and ``agent_links_required`` lists
+    the URLs to fetch before calling again with the same input.
+    """
     _validate_link_options(link_depth, max_links)
     target_id = _validate_target_id(target_id)
     run_id = _validate_run_id(run_id)
@@ -2053,6 +2193,11 @@ def ingest_agent_fetch(
         raise WorkspaceError("target is not active in the current configuration")
     selected_source_url = (
         str(target["url"]) if source_url is None else _validate_url(source_url)
+    )
+    agent_documents = (
+        None
+        if linked_documents_path is None
+        else _read_agent_linked_documents(Path(linked_documents_path))
     )
     state = _state_dir(root)
     if _existing_pending_paths(state, target_id) is not None:
@@ -2081,7 +2226,17 @@ def ingest_agent_fetch(
         link_depth=link_depth,
         max_links=max_links,
         link_evidence_incomplete=link_evidence_incomplete,
+        agent_documents=agent_documents,
     )
+    if result.get("action") == "agent_links_required":
+        return {
+            **result,
+            "run_id": run_id,
+            "target_id": target_id,
+            "name": target["name"],
+            "link_depth": link_depth,
+            "max_links": max_links,
+        }
     if result.get("action") in {"baseline_created", "unchanged", "review"}:
         _try_record_observation(state, target_id, "last_checked_at")
     return result
@@ -3113,6 +3268,11 @@ def _parser() -> argparse.ArgumentParser:
     check_parser.add_argument("--compact", action="store_true")
     check_parser.add_argument("--link-depth", type=int, default=_DEFAULT_LINK_DEPTH)
     check_parser.add_argument("--max-links", type=int, default=_MAX_LINKS)
+    check_parser.add_argument(
+        "--agent-fetch",
+        action="store_true",
+        help="fetch nothing; return every due target for the agent's Web fetch",
+    )
 
     ingest_parser = subparsers.add_parser("ingest")
     ingest_parser.add_argument("--target-id", required=True)
@@ -3132,6 +3292,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     ingest_parser.add_argument("--link-depth", type=int, default=_DEFAULT_LINK_DEPTH)
     ingest_parser.add_argument("--max-links", type=int, default=_MAX_LINKS)
+    ingest_parser.add_argument(
+        "--linked-documents",
+        type=Path,
+        help=(
+            "agent mode: JSON array of linked documents the agent fetched "
+            "(use [] first); linked documents are never fetched by this process"
+        ),
+    )
 
     status_parser = subparsers.add_parser("status")
     status_parser.add_argument("--target-id")
@@ -3164,6 +3332,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 compact=args.compact,
                 link_depth=args.link_depth,
                 max_links=args.max_links,
+                agent_fetch=args.agent_fetch,
             )
         elif args.command == "ingest":
             result = ingest_agent_fetch(
@@ -3177,6 +3346,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 links_path=args.links,
                 link_depth=args.link_depth,
                 max_links=args.max_links,
+                linked_documents_path=args.linked_documents,
             )
         elif args.command == "status":
             result = observation_status(args.workspace, target_id=args.target_id)

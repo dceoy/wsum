@@ -538,21 +538,40 @@ def test_check_batches_targets_and_contains_failures(
 
 
 @pytest.mark.parametrize(
-    ("status", "expected_action"),
-    [(403, "agent_fetch_required"), (429, "error")],
-    ids=["forbidden", "other-status"],
+    ("failure", "expected_reason"),
+    [
+        (
+            workspace.monitor.HTTPStatusError(
+                403, source_url="https://redirected.example/releases/current"
+            ),
+            "http_403",
+        ),
+        (
+            workspace.monitor.EgressDeniedError(
+                "proxy refused the tunnel: HTTP 403",
+                status=403,
+                source_url="https://redirected.example/releases/current",
+            ),
+            "egress_denied",
+        ),
+        (workspace.monitor.HTTPStatusError(429), None),
+        (
+            workspace.monitor.MonitorError("proxy refused the tunnel: HTTP 407"),
+            None,
+        ),
+    ],
+    ids=["forbidden", "egress-denied", "other-status", "other-proxy-failure"],
 )
-def test_check_routes_only_forbidden_to_agent_fetch(
+def test_check_routes_only_forbidden_or_egress_denied_to_agent_fetch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    status: int,
-    expected_action: str,
+    failure: Exception,
+    expected_reason: str | None,
 ) -> None:
     _write_targets(tmp_path / "targets.csv", "Example,https://example.com/,,true\n")
     monkeypatch.setattr(workspace, "_new_run_id", lambda: _RUN_ID)
-    final_url = "https://redirected.example/releases/current"
 
-    def forbidden(
+    def fail(
         _state: Path,
         _target: dict[str, object],
         _run_id: str,
@@ -561,28 +580,27 @@ def test_check_routes_only_forbidden_to_agent_fetch(
         max_links: int,
     ) -> dict[str, object]:
         del link_depth, max_links
-        raise workspace.monitor.HTTPStatusError(
-            status, source_url=final_url if status == 403 else ""
-        )
+        raise failure
 
-    monkeypatch.setattr(workspace, "_monitor_target", forbidden)
+    monkeypatch.setattr(workspace, "_monitor_target", fail)
     result = check(tmp_path, tmp_path / "targets.csv")
     outcome = cast("list[dict[str, object]]", result["targets"])[0]
 
-    assert outcome["action"] == expected_action
-    if status == 403:
+    if expected_reason is None:
+        assert outcome["action"] == "error"
+        assert outcome["error"] == str(failure)
+    else:
         assert outcome == {
             "action": "agent_fetch_required",
+            "reason": expected_reason,
             "run_id": _RUN_ID,
             "target_id": load_targets(tmp_path / "targets.csv")[0]["target_id"],
             "name": "Example",
-            "url": final_url,
+            "url": "https://redirected.example/releases/current",
             "status": 403,
             "link_depth": workspace._DEFAULT_LINK_DEPTH,
             "max_links": workspace._MAX_LINKS,
         }
-    else:
-        assert outcome["error"] == "fetch failed: HTTP 429"
 
 
 @pytest.mark.parametrize(
@@ -6027,3 +6045,231 @@ def test_restore_existing_pending_group_preserves_undo_on_sync_failure(
     ):
         workspace._recover_pending(state, "example")
     assert workspace._read_recovery_record(state, "example") == record
+
+
+def _no_python_fetch(*_args: object, **_kwargs: object) -> object:
+    message = "agent mode must not fetch from Python"
+    raise AssertionError(message)
+
+
+def test_check_agent_fetch_hands_every_due_target_to_the_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    targets = tmp_path / "targets.csv"
+    _write_targets(
+        targets,
+        "Example,https://example.com/,,true\nOff,https://off.example/,,false\n",
+    )
+    monkeypatch.setattr(workspace, "_new_run_id", lambda: _RUN_ID)
+    monkeypatch.setattr(workspace.monitor, "fetch_document", _no_python_fetch)
+
+    result = check(tmp_path, targets, agent_fetch=True, link_depth=2, max_links=5)
+
+    assert result["targets"] == [
+        {
+            "action": "agent_fetch_required",
+            "reason": "agent_fetch",
+            "run_id": _RUN_ID,
+            "target_id": load_targets(targets)[0]["target_id"],
+            "name": "Example",
+            "url": "https://example.com/",
+            "link_depth": 2,
+            "max_links": 5,
+        },
+        {
+            "action": "skipped",
+            "target_id": load_targets(targets)[1]["target_id"],
+            "name": "Off",
+        },
+    ]
+
+
+def test_agent_mode_ingest_collects_linked_documents_from_the_agent(  # ruff: ignore[too-many-locals]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    targets = tmp_path / "targets.csv"
+    _write_targets(targets, "Example,https://example.com/,,true\n")
+    target_id = str(load_targets(targets)[0]["target_id"])
+    monkeypatch.setattr(workspace.monitor, "fetch_document", _no_python_fetch)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    def write(name: str, value: object) -> Path:
+        path = scratch / name
+        text = value if isinstance(value, str) else json.dumps(value)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def ingest(page: str, links: list[str], manifest: object) -> dict[str, object]:
+        return workspace.ingest_agent_fetch(
+            tmp_path,
+            targets,
+            target_id=target_id,
+            run_id=_RUN_ID,
+            input_path=write("page.txt", page),
+            links_path=write("links.json", links),
+            link_depth=2,
+            linked_documents_path=write("manifest.json", manifest),
+        )
+
+    assert ingest("Releases\n", [], [])["action"] == "baseline_created"
+
+    child = "https://example.com/release"
+    broken = "https://example.com/broken"
+    gone = "https://example.com/gone"
+    page = "Releases\nNew release\n"
+    links = [child, broken, gone]
+    first = ingest(page, links, [])
+    assert first == {
+        "action": "agent_links_required",
+        "urls": [broken, gone, child],
+        "run_id": _RUN_ID,
+        "target_id": target_id,
+        "name": "Example",
+        "link_depth": 2,
+        "max_links": workspace._MAX_LINKS,
+    }
+    assert workspace.pending_reviews(tmp_path, targets=targets)["reviews"] == []
+
+    nested = "https://example.com/release/details"
+    child_entry = {
+        "url": child,
+        "input": str(write("child.txt", "Release notes\n")),
+        "content_type": "text/plain",
+        "links": str(write("child-links.json", [nested])),
+    }
+    broken_entry = {
+        "url": broken,
+        "input": str(write("broken.txt", "Signed\n")),
+        "content_type": "text/plain",
+        "source_url": "https://cdn.example.com/a?token=abc",
+    }
+    gone_entry = {"url": gone, "error": "HTTP 404"}
+    entries = [child_entry, broken_entry, gone_entry]
+    second = ingest(page, links, entries)
+    assert second["action"] == "agent_links_required"
+    assert second["urls"] == [nested]
+
+    nested_entry = {
+        "url": nested,
+        "input": str(write("nested.txt", "Details\n")),
+        "content_type": "text/plain",
+        "source_url": nested,
+    }
+    review = ingest(page, links, [*entries, nested_entry])
+    assert review["action"] == "review"
+    pending = workspace.pending_reviews(tmp_path, targets=targets, target_id=target_id)
+    reviews = cast("list[dict[str, Any]]", pending["reviews"])
+    assert reviews[0]["link_review"] == {
+        "documents": [
+            {"url": broken, "error": "url must not contain credentials"},
+            {"url": gone, "error": "agent fetch failed: HTTP 404"},
+            {
+                "url": child,
+                "source_url": child,
+                "text": "Release notes\n",
+                "truncated": False,
+            },
+            {
+                "url": nested,
+                "source_url": nested,
+                "text": "Details\n",
+                "truncated": False,
+            },
+        ],
+        "omitted": 0,
+        "incomplete": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (b"\xff", "UTF-8 JSON array"),
+        (b"{", "UTF-8 JSON array"),
+        (b"{}", "JSON array of entries"),
+        (b"[1]", "entry is invalid"),
+        (b'[{"url": "https://example.com/a"}]', "entry is invalid"),
+        (b'[{"url": "https://example.com/a", "error": 1}]', "entry is invalid"),
+        (
+            (
+                b'[{"url": "https://example.com/a", "error": "x"},'
+                b' {"url": "https://example.com/a", "error": "y"}]'
+            ),
+            "repeats a URL",
+        ),
+    ],
+    ids=["utf8", "json", "object", "scalar", "keys", "type", "duplicate"],
+)
+def test_agent_linked_documents_manifest_is_validated(
+    tmp_path: Path, content: bytes, message: str
+) -> None:
+    targets = tmp_path / "targets.csv"
+    _write_targets(targets, "Example,https://example.com/,,true\n")
+    page = tmp_path / "page.txt"
+    page.write_text("content\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(content)
+
+    with pytest.raises(WorkspaceError, match=message):
+        workspace.ingest_agent_fetch(
+            tmp_path,
+            targets,
+            target_id=str(load_targets(targets)[0]["target_id"]),
+            run_id=_RUN_ID,
+            input_path=page,
+            linked_documents_path=manifest,
+        )
+
+
+@pytest.mark.parametrize(
+    ("entry_extra", "expected_incomplete"),
+    [({}, True), ({"links": "links"}, False)],
+    ids=["text-without-link-list", "text-with-link-list"],
+)
+def test_agent_text_linked_document_without_links_blocks_deeper_completeness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_extra: dict[str, str],
+    expected_incomplete: bool,
+) -> None:
+    targets = tmp_path / "targets.csv"
+    _write_targets(targets, "Example,https://example.com/,,true\n")
+    target_id = str(load_targets(targets)[0]["target_id"])
+    monkeypatch.setattr(workspace.monitor, "fetch_document", _no_python_fetch)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    child = "https://example.com/release"
+    (scratch / "child.txt").write_text("Release notes\n", encoding="utf-8")
+    (scratch / "child-links.json").write_text("[]", encoding="utf-8")
+    entry = {
+        "url": child,
+        "input": str(scratch / "child.txt"),
+        "content_type": "text/plain; charset=utf-8",
+    }
+    if entry_extra:
+        entry["links"] = str(scratch / "child-links.json")
+    manifest = scratch / "manifest.json"
+
+    def ingest(page: str, links: list[str], entries: list[object]) -> str:
+        (scratch / "page.txt").write_text(page, encoding="utf-8")
+        (scratch / "links.json").write_text(json.dumps(links), encoding="utf-8")
+        manifest.write_text(json.dumps(entries), encoding="utf-8")
+        return str(
+            workspace.ingest_agent_fetch(
+                tmp_path,
+                targets,
+                target_id=target_id,
+                run_id=_RUN_ID,
+                input_path=scratch / "page.txt",
+                links_path=scratch / "links.json",
+                link_depth=2,
+                linked_documents_path=manifest,
+            )["action"]
+        )
+
+    assert ingest("Releases\n", [], []) == "baseline_created"
+    assert ingest("Releases\nNew\n", [child], [entry]) == "review"
+    pending = workspace.pending_reviews(tmp_path, targets=targets, target_id=target_id)
+    reviews = cast("list[dict[str, Any]]", pending["reviews"])
+    assert reviews[0]["link_review"]["incomplete"] is expected_incomplete

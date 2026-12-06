@@ -18,7 +18,9 @@ are unsupported; context is not required.
 
 The runtime needs Python 3.11+ with `pypdf`, local scratch space, the
 installed skills, authenticated Drive access, Sheets cell reads for
-Spreadsheet targets, and public-web access to monitored sites. A search
+Spreadsheet targets, and the host agent's Web fetch tool, which reads every
+monitored page and linked document (the bundled scripts make no network
+requests). A search
 tool helps with external verification but is not required for fact-only
 reports. Run at most **one non-overlapping Routine** per workspace.
 
@@ -104,7 +106,9 @@ listings, corrupt newest manifests, unsafe paths, missing payloads, hash
 mismatch, stale expected identity or unavailable transfer operations stop. A failure is not an empty
 first run, and no older generation is silently selected. Cleanup failures can
 leave extra files without invalidating an already verified commit.
-Do not bypass environment-denied HTTP 403 with main-agent fetch. Keep resolved
+Monitored pages are read only with the main agent's Web fetch tool; never
+fetch them from Python or the shell, and never change or work around the
+container's network policy. Keep resolved
 context, credentials and tokens out of persisted state.
 
 ## Redundant checkpoint elimination
@@ -147,42 +151,54 @@ the start of every session (PyPI is on the trusted allowlist):
 python -m pip install "pypdf>=6.21.1,<8"
 ```
 
-**Custom allowlist.** Outbound HTTP(S) goes through the environment's proxy.
-The owner must add every monitored host **and every redirect target host**
-(for example `www.` variants, CDNs, canonical hosts) to the custom allowlist.
-A host the proxy refuses is a per-target fetch error, not a run failure: for
-`https://` targets the CONNECT is refused (`proxy refused the tunnel: HTTP
-403`), including at a redirect hop. For `http://` targets a proxy denial is an
-ordinary HTTP 403 response that cannot be told apart from an origin 403;
-prefer `https://` targets and do not bypass environment-denied 403s with
-main-agent fetch.
+**Monitored pages: main-agent Web fetch only.** The trusted policy refuses
+monitored websites to processes in the container, and the skills never try:
+core `check --agent-fetch` fetches nothing and returns each due target as
 
-**Proxy mode.** `monitor.py` selects proxy mode per request from the standard
-environment: `HTTPS_PROXY`/`https_proxy` for `https://` targets,
-`HTTP_PROXY`/`http_proxy` for `http://` targets. Hosts matched by
-`NO_PROXY`/`no_proxy` (`*`, exact hosts, domain suffixes; no CIDR) use the
-direct path. Only `http://` proxy URLs are supported; credentials in the proxy
-URL are sent as `Proxy-Authorization` and never logged. `https://` targets use
-a CONNECT tunnel with end-to-end TLS (SNI and certificate hostname
-verification against the default CA store; a proxy CA supplied via
-`SSL_CERT_FILE` is honored). `http://` targets use an absolute-URI request.
+```json
+{
+  "action": "agent_fetch_required",
+  "reason": "agent_fetch",
+  "url": "<target>",
+  "run_id": "...",
+  "target_id": "...",
+  "link_depth": 1,
+  "max_links": 100
+}
+```
 
-| Check                                                           | Direct mode        | Proxy mode                 |
-| --------------------------------------------------------------- | ------------------ | -------------------------- |
-| Scheme, port, URL credentials, sensitive query names            | client             | client                     |
-| Per-hop redirect validation, redirect limit                     | client             | client                     |
-| 10 MiB size cap, connect/read/total deadlines, content handling | client             | client                     |
-| Public-address check for IP-literal hosts                       | client             | client                     |
-| DNS resolution and public-IP enforcement for hostnames          | client (pinned IP) | **delegated to the proxy** |
+`web-update-report` reads `url` with the host's Web fetch tool (which runs
+outside the container's sandboxed network under its own policy), saves the
+verbatim page text and its link list to scratch files, and records them with
+core `ingest`. When a changed page has newly added links, `ingest` records
+nothing and returns `agent_links_required` with the URLs; the agent fetches
+those with Web fetch too, lists them (or their failures) in a
+`--linked-documents` manifest and repeats `ingest`. The wrapper persists after
+every `check` and `ingest`. `ingest` validates source URLs offline, so the
+scripts make no DNS lookups or connections. No custom allowlist, proxy change
+or link-depth change is needed, and nothing changes or works around the
+network policy. If Web fetch is unavailable or refuses a URL, that target or
+linked document fails and its baseline is unchanged.
 
-The client cannot pin the destination address through a tunnel, so SSRF
-protection for hostnames in proxy mode depends on the proxy and its
-allowlist. Direct mode is unchanged.
+Web fetch tools usually return extracted (sometimes model-processed) text
+rather than raw bytes, so snapshots are text-based: no PDF parsing of the raw
+file, and a tool whose output varies between reads can produce spurious diffs
+that materiality review should dismiss. Ask for the same verbatim text on
+every run to keep snapshots stable.
+
+**Direct CLI mode (not used by the skills).** Without `--agent-fetch`,
+`workspace.py check` still fetches targets itself. `monitor.py` then selects
+proxy mode per request from `HTTPS_PROXY`/`HTTP_PROXY` (honoring `NO_PROXY`),
+using a CONNECT tunnel with end-to-end TLS for `https://` targets; DNS and
+destination-IP enforcement for hostnames are delegated to the proxy. A proxy
+HTTP 403 is reported as `agent_fetch_required` with `reason: egress_denied`,
+and an origin HTTP 403 as `reason: http_403`.
 
 **Drive state** is handled exactly as above through the claude.ai Drive
-connector; proxy mode only affects the monitor's public-web fetches.
+connector.
 
 **Status: unverified.** The G0–G5 live gates — connector byte-exact
-round-trip, allowlisted fetch through the proxy, cross-session restore and an
-unattended run — have **not** been verified against a live Cowork web session.
-Offline unit tests cover the proxy fetch path only with mocked sockets.
+round-trip, Web fetch → `ingest` of targets and linked documents,
+cross-session restore and an unattended run — have **not** been verified
+against a live Cowork web session. Offline unit tests cover agent-mode
+`check`/`ingest` and the linked-documents manifest with local files.
