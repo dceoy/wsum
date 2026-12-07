@@ -62,8 +62,9 @@ independent digest.
    re-list and require it to be the unique newest generation. Then trash the
    generations beyond the newest three.
 4. Publish completed reports only after pending reviews clear: a byte-exact
-   Markdown file plus a Google Doc converted from it, both verified
-   (`verify-download`, `verify-doc`) before `ledger --record`, then
+   Markdown file, verified with `verify-download` before `ledger --record`,
+   plus a Google Doc converted from it and checked with `verify-doc`; a Doc
+   failure is reported as a warning and does not block the ledger. Then
    checkpoint again.
 
 The file reference makes the connector upload the local file's own bytes, and

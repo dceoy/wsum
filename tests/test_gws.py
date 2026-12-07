@@ -409,13 +409,13 @@ def test_verify_doc_normalizes_docs_round_trip(tmp_path: Path) -> None:
     exported.write_bytes(_DOC_EXPORT.encode("utf-8"))
     result = gws.verify_doc(exported, canonical)
     assert result["verified"] is True
-    assert result["tokens"] == 75
+    assert result["tokens"] == 74
     for old, new in (("2.0 released", "3.0 released"), ("Step one", "Step")):
         exported.write_bytes(_DOC_EXPORT.replace(old, new).encode("utf-8"))
         with pytest.raises(gws.GwsError, match="differs from canonical report"):
             gws.verify_doc(exported, canonical)
     exported.write_bytes(_DOC_EXPORT.encode("utf-8") + b" extra")
-    with pytest.raises(gws.GwsError, match="at token 75"):
+    with pytest.raises(gws.GwsError, match="at token 74"):
         gws.verify_doc(exported, canonical)
     exported.write_bytes(b"\xff\xfe")
     with pytest.raises(gws.GwsError, match="exported Doc is not UTF-8"):
@@ -425,6 +425,32 @@ def test_verify_doc_normalizes_docs_round_trip(tmp_path: Path) -> None:
         gws.verify_doc(exported, canonical)
     exported.unlink()
     with pytest.raises(gws.GwsError, match="regular file"):
+        gws.verify_doc(exported, canonical)
+
+
+def test_verify_doc_normalizes_list_numbers_entities_and_tags(tmp_path: Path) -> None:
+    # Captured live: Docs renumbers "1./1./1." and a separate "3./4." list,
+    # decodes entities, and replaces <br>/<b> with a space/bold markup.
+    canonical = tmp_path / "report.md"
+    canonical.write_text(
+        "# Probe\n\n1. alpha\n1. beta\n1. gamma\n\n3. three\n4. four\n\n"
+        "| A | B |\n| --- | --- |\n| x &amp; y | a<br>b |\n\n"
+        "Tom &amp; Jerry <b>bold</b> line\n",
+        encoding="utf-8",
+    )
+    exported = tmp_path / "export.md"
+    exported.write_text(
+        "# Probe\n\n1. alpha  \n     \n2. beta  \n     \n3. gamma  \n     \n"
+        "4. three  \n     \n5. four\n\n| A | B |\n| :---- | :---- |\n"
+        "| x & y | a b |\n\nTom & Jerry **bold** line",
+        encoding="utf-8",
+    )
+    assert gws.verify_doc(exported, canonical)["tokens"] == 16
+    exported.write_text(
+        exported.read_text(encoding="utf-8").replace("gamma", "delta"),
+        encoding="utf-8",
+    )
+    with pytest.raises(gws.GwsError, match="differs from canonical report"):
         gws.verify_doc(exported, canonical)
 
 

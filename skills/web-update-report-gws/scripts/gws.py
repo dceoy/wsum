@@ -18,6 +18,7 @@ import argparse
 import csv
 import gzip
 import hashlib
+import html
 import importlib.util
 import io
 import json
@@ -162,6 +163,8 @@ _DOC_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _DOC_AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
 _DOC_SELF_LINK_RE = re.compile(r"\[([^\]\s]+)\]\(\1\)")
 _DOC_FENCE_RE = re.compile(r"^[ \t]*(?:```|~~~).*$", re.MULTILINE)
+_DOC_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
+_DOC_LIST_MARKER_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+", re.MULTILINE)
 _DOC_TOKEN_RE = re.compile(r"[^\W_]+")
 
 
@@ -170,8 +173,9 @@ def _doc_tokens(content: bytes, label: str) -> list[str]:
 
     The Docs Markdown import/export round trip drops HTML comments and fence
     info strings, rewrites autolinks as ``[url](url)``, adds backslash
-    escapes, trailing spaces and table-delimiter colons, and drops blank
-    lines. Those rewrites are normalized identically on both sides; any other
+    escapes, trailing spaces and table-delimiter colons, drops blank lines,
+    renumbers ordered lists, decodes HTML entities, and replaces inline HTML
+    tags. Those rewrites are normalized identically on both sides; any other
     difference in the ordered word sequence fails closed.
 
     Returns:
@@ -189,6 +193,8 @@ def _doc_tokens(content: bytes, label: str) -> list[str]:
     text = _DOC_FENCE_RE.sub("", text)
     text = _DOC_AUTOLINK_RE.sub(r"\1", text)
     text = _DOC_SELF_LINK_RE.sub(r"\1", text)
+    text = html.unescape(_DOC_TAG_RE.sub(" ", text))
+    text = _DOC_LIST_MARKER_RE.sub("", text)
     tokens = _DOC_TOKEN_RE.findall(text)
     if not tokens:
         raise GwsError(f"{label} has no readable text")

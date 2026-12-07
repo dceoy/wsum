@@ -507,14 +507,21 @@ python "$GWS_SKILL_DIR/scripts/gws.py" ledger \
    `gws.py verify-doc --file "$EXPORTED" --expected "$REPORT"`. The check
    normalizes the known Docs round-trip rewrites (dropped HTML comments and
    fence languages, autolinks, escapes, trailing spaces, table delimiters,
-   blank lines) and fails closed on any other difference in the ordered words.
-6. Only after **both** verifications pass, run the same `ledger` command with
-   `--record`, then persist a new snapshot generation.
+   blank lines, renumbered ordered lists, decoded HTML entities, replaced
+   inline tags) and fails on any other difference in the ordered words. The
+   Doc is a convenience copy: if its creation, export or `verify-doc` fails,
+   report a **warning** naming the Doc and the reason and continue. Never
+   overwrite, recreate or trash it automatically.
+6. Once the Markdown file verifies and the Doc step has finished (verified or
+   warned), run the same `ledger` command with `--record`, then persist a new
+   snapshot generation. A Doc warning never blocks the ledger, so a Doc that
+   Docs renders differently cannot hold a run undelivered forever.
 
 The exact names are the delivery idempotency keys while delivery is pending;
 the ledger is the durable completion marker afterward. If delivery succeeds
 but ledger persistence fails, the next invocation finds both files by name,
-verifies them, and records completion without creating duplicates. Once the
+verifies them (repeating any Doc warning), and records completion without
+creating duplicates. Once the
 ledger is durable, later invocations do not touch those Drive files, so user
 edits or deletion are not silently reversed.
 
@@ -534,7 +541,8 @@ is not part of the canonical contract.
 - A workspace change succeeds locally but Drive workspace persistence fails before the new snapshot verifies: do not treat the local mutation as durable; recover from the newest previously committed workspace snapshot.
 - Workspace persistence fails after material finalize: do not treat the local report or state transition as durable; recover from the newest previously committed workspace snapshot.
 - A run still has pending reviews: keep its canonical report in the persisted `output/` tree and do not publish the Drive report yet.
-- Drive Markdown or Google Doc delivery or read-back verification fails: leave the ledger unchanged and retry delivery from the canonical persisted report on a later invocation.
+- Drive Markdown delivery or read-back verification fails: leave the ledger unchanged and retry delivery from the canonical persisted report on a later invocation.
+- Google Doc creation, export, or `verify-doc` fails: report a warning for that run's Doc and still record delivery once the Markdown file verified; do not overwrite or recreate the Doc.
 - Drive delivery succeeds but ledger persistence fails: reuse and verify the same exact Drive files on retry, then persist the ledger again.
 - Multiple files with the same exact report name exist: stop delivery and surface the ambiguity.
 - Snapshot conflict: discard only the conflicted pending transaction through the core API, persist that cleanup, then let a later check refetch it.
