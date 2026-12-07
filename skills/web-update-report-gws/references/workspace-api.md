@@ -305,7 +305,7 @@ A composite runtime that externalizes reports must therefore restore any durable
 
 ## Safety and limits
 
-- In direct CLI mode, static fetching accepts only HTTP(S) URLs that resolve to public IP addresses and revalidates redirects. When the standard `HTTPS_PROXY`/`HTTP_PROXY` environment applies to a target (and `NO_PROXY` does not bypass it), the fetch goes through that proxy: all URL, redirect, size and time checks still apply, but DNS resolution and destination-IP enforcement for hostnames are delegated to the proxy. See [proxy mode](../../../docs/claude-code-routines.md#cowork-on-the-web--trusted-network-profile).
+- In direct CLI mode, static fetching accepts only HTTP(S) URLs that resolve to public IP addresses and revalidates redirects. When the standard `HTTPS_PROXY`/`HTTP_PROXY` environment applies to a target (and `NO_PROXY` does not bypass it), the fetch goes through that proxy: all URL, redirect, size and time checks still apply, but DNS resolution and destination-IP enforcement for hostnames are delegated to the proxy. See [proxy mode](../../../docs/claude-code-routines.md#claude-code-on-the-web-profile).
 - Never provide credentials or cookies to monitored targets.
 - The skill workflow fetches only through the main agent's Web fetch tool (`check --agent-fetch`, `ingest --linked-documents`); the scripts make no network requests then. In direct CLI mode, only HTTP 403 or egress denial of the parent static fetch escalates to Web fetch. Never bypass the container's network policy or use browser rendering.
 - The monitor bounds fetched bytes, redirects, PDF expansion, XML structure, extracted text, normalized snapshots, and diffs.

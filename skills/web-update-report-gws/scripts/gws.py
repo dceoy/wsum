@@ -1,13 +1,20 @@
-"""Deterministic local Google Workspace projection and snapshot operations.
+"""Deterministic local helpers for the Google Drive persistence of the workspace.
 
-Google connector transport and permissions remain the host agent's responsibility.
+The host agent performs every Google connector call. These helpers only build,
+check and restore local files so that each connector transfer can be verified
+byte-for-byte:
+
+* uploads use a Drive ``create_file`` *file reference* (``sha256:<hex>:<path>``)
+  so the bytes never pass through the model;
+* downloads use ``download_file_content``, which saves the exact bytes to a
+  local file;
+* every generation is one self-contained, gzip-compressed JSON snapshot whose
+  file name carries the SHA-256 of its exact bytes.
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
-import binascii
 import csv
 import gzip
 import hashlib
@@ -22,6 +29,7 @@ import stat
 import sys
 import tempfile
 import typing
+import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -34,18 +42,26 @@ FIELDS = (
     "priority",
     "enabled",
 )
-SNAPSHOT_RE = re.compile(r"^workspace-(\d{8}T\d{6}Z)\.json$")
+SNAPSHOT_FORMAT = "wsum-snap-1"
+SNAPSHOT_RE = re.compile(r"^workspace-(\d{8}T\d{6}Z)-([0-9a-f]{64})\.json\.gz$")
 RUN_ID_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 MAX_FILES = 2000
 MAX_ENTRY = 64 * 1024 * 1024
 MAX_TOTAL = 256 * 1024 * 1024
+MAX_SNAPSHOT = 64 * 1024 * 1024
+MAX_PAYLOAD = MAX_TOTAL + 64 * 1024 * 1024
 CONTROL_LIMIT = 32
-MAX_MANIFEST = 2 * 1024 * 1024
 MAX_TARGET_CSV = 1024 * 1024
 MAX_BINDING_BYTES = 4096
 MAX_DRIVE_ID_LENGTH = 256
 FOLDER_BINDING_ID_COUNT = 3
+MAX_CONTEXT_MARKDOWN = 256 * 1024
+MAX_CONTEXT_TEXT = 128 * 1024
+KEEP_GENERATIONS = 3
+SNAPSHOT_MTIME_PREFIX = "internal/state/snapshots/"
+MAX_MTIME_NS = 2**63
 
 
 class GwsError(ValueError):
@@ -75,50 +91,142 @@ def _write_atomic(path: Path, content: bytes) -> None:
         temp.unlink(missing_ok=True)
 
 
-def transfer_encode(path: Path) -> dict[str, str | int]:
-    """Expose exact local UTF-8 bytes for a connector base64Content upload."""
-    content = _text_bytes(path)
-    return {
-        "base64Content": base64.b64encode(content).decode("ascii"),
-        "sha256": _digest(content),
-        "size": len(content),
-    }
+def _read_regular(path: Path, limit: int, label: str) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise GwsError(f"{label} must be an existing regular file")
+    with path.open("rb") as stream:
+        content = stream.read(limit + 1)
+    if len(content) > limit:
+        raise GwsError(f"{label} exceeds size limit")
+    return content
 
 
-def transfer_text(path: Path) -> dict[str, str | int]:
-    """Relay exact local UTF-8 contents to Drive create_file.textContent."""
-    content = _text_bytes(path)
-    return {
-        "textContent": content.decode("utf-8"),
-        "sha256": _digest(content),
-        "size": len(content),
-    }
+def _json_bytes(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
 
 
-def transfer_decode(
-    source: Path, destination: Path, size: int, sha256: str | None
-) -> dict[str, str | int | bool]:
-    """Materialize a connector Base64 response and check independent expectations."""
-    if destination.exists() or destination.is_symlink():
-        raise GwsError("transfer destination must not exist")
-    if size < 0 or size > MAX_ENTRY:
-        raise GwsError("invalid transfer byte size")
-    if sha256 is not None and not SHA_RE.fullmatch(sha256):
-        raise GwsError("invalid expected transfer SHA-256")
-    encoded = source.read_bytes().strip()
-    if len(encoded) > ((MAX_ENTRY + 2) // 3) * 4:
-        raise GwsError("encoded transfer exceeds size limit")
-    try:
-        content = base64.b64decode(encoded, validate=True)
-    except (ValueError, binascii.Error) as exc:
-        raise GwsError("invalid connector Base64 content") from exc
-    if len(content) != size:
-        raise GwsError("connector transfer size mismatch")
+def _unique_object(pairs: list[tuple[str, typing.Any]]) -> dict[str, typing.Any]:
+    result: dict[str, typing.Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise GwsError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _load_json(path: Path, limit: int, label: str) -> typing.Any:
+    return json.loads(
+        _read_regular(path, limit, label), object_pairs_hook=_unique_object
+    )
+
+
+def file_reference(path: Path) -> dict[str, str | int]:
+    """Describe a local file as a Drive ``create_file`` file reference."""
+    content = _read_regular(path, MAX_SNAPSHOT, "upload source")
     digest = _digest(content)
-    if sha256 is not None and digest != sha256:
-        raise GwsError("connector transfer SHA-256 mismatch")
-    _write_atomic(destination, content)
-    return {"sha256": digest, "size": len(content), "verified": sha256 is not None}
+    return {
+        "base64Content": f"sha256:{digest}:{path.resolve().as_posix()}",
+        "sha256": digest,
+        "size": len(content),
+    }
+
+
+def verify_download(
+    downloaded: Path,
+    *,
+    sha256: str | None = None,
+    size: int | None = None,
+    expected: Path | None = None,
+) -> dict[str, str | int | bool]:
+    """Compare a connector download with independent size/SHA-256 expectations."""
+    if expected is not None:
+        if sha256 is not None or size is not None:
+            raise GwsError("use either --expected or --sha256/--size")
+        reference = _read_regular(expected, MAX_SNAPSHOT, "expected file")
+        sha256, size = _digest(reference), len(reference)
+    if sha256 is None or not SHA_RE.fullmatch(sha256):
+        raise GwsError("an independent lowercase SHA-256 is required")
+    if size is not None and (size < 0 or size > MAX_SNAPSHOT):
+        raise GwsError("invalid expected byte size")
+    content = _read_regular(downloaded, MAX_SNAPSHOT, "downloaded file")
+    if size is not None and len(content) != size:
+        raise GwsError("downloaded size mismatch")
+    if _digest(content) != sha256:
+        raise GwsError("downloaded SHA-256 mismatch")
+    return {"verified": True, "sha256": sha256, "size": len(content)}
+
+
+_DOC_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_DOC_AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
+_DOC_SELF_LINK_RE = re.compile(r"\[([^\]\s]+)\]\(\1\)")
+_DOC_FENCE_RE = re.compile(r"^[ \t]*(?:```|~~~).*$", re.MULTILINE)
+_DOC_TOKEN_RE = re.compile(r"[^\W_]+")
+
+
+def _doc_tokens(content: bytes, label: str) -> list[str]:
+    """Tokenize Markdown into the readable words a Google Doc export keeps.
+
+    The Docs Markdown import/export round trip drops HTML comments and fence
+    info strings, rewrites autolinks as ``[url](url)``, adds backslash
+    escapes, trailing spaces and table-delimiter colons, and drops blank
+    lines. Those rewrites are normalized identically on both sides; any other
+    difference in the ordered word sequence fails closed.
+
+    Returns:
+        The ordered word and number tokens of the readable text.
+
+    Raises:
+        GwsError: If the content is not UTF-8 or has no readable text.
+    """
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise GwsError(f"{label} is not UTF-8") from exc
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\\", "")
+    text = _DOC_COMMENT_RE.sub("", text)
+    text = _DOC_FENCE_RE.sub("", text)
+    text = _DOC_AUTOLINK_RE.sub(r"\1", text)
+    text = _DOC_SELF_LINK_RE.sub(r"\1", text)
+    tokens = _DOC_TOKEN_RE.findall(text)
+    if not tokens:
+        raise GwsError(f"{label} has no readable text")
+    return tokens
+
+
+def verify_doc(exported: Path, expected: Path) -> dict[str, str | int | bool]:
+    """Compare a Google Doc Markdown export with its canonical report.
+
+    Returns:
+        The verified token count and the SHA-256 of the canonical tokens.
+
+    Raises:
+        GwsError: If the readable text differs or either file is invalid.
+    """
+    canonical = _doc_tokens(
+        _read_regular(expected, MAX_SNAPSHOT, "canonical report"), "canonical report"
+    )
+    actual = _doc_tokens(
+        _read_regular(exported, MAX_SNAPSHOT, "exported Doc"), "exported Doc"
+    )
+    if actual != canonical:
+        index = next(
+            (
+                position
+                for position, pair in enumerate(zip(actual, canonical, strict=False))
+                if pair[0] != pair[1]
+            ),
+            min(len(actual), len(canonical)),
+        )
+        raise GwsError(
+            f"exported Doc text differs from canonical report at token {index}"
+        )
+    return {
+        "verified": True,
+        "tokens": len(canonical),
+        "text_sha256": _digest("\n".join(canonical).encode("utf-8")),
+    }
 
 
 def _timestamp(value: str) -> datetime:
@@ -131,52 +239,282 @@ def _timestamp(value: str) -> datetime:
     return result
 
 
+def _name_parts(name: str) -> tuple[str, str]:
+    match = SNAPSHOT_RE.fullmatch(name)
+    if match is None:
+        raise GwsError(f"unexpected file in workspaces folder: {name!r}")
+    _timestamp(match.group(1))
+    return match.group(1), match.group(2)
+
+
 def _snapshot_record(value: object) -> dict[str, str]:
     if not isinstance(value, dict):
         raise GwsError("snapshot must contain name and id strings")
     record = typing.cast("dict[str, object]", value)
     if set(record) != {"name", "id"} or any(
-        not isinstance(item, str) or not item.strip() for item in record.values()
+        not isinstance(item, str) for item in record.values()
     ):
         raise GwsError("snapshot must contain name and id strings")
-    return typing.cast("dict[str, str]", record)
+    result = typing.cast("dict[str, str]", record)
+    if not DRIVE_ID_RE.fullmatch(result["id"]):
+        raise GwsError("invalid Drive file ID")
+    _name_parts(result["name"])
+    return result
 
 
-def next_generation(snapshots: object, now: datetime, expected_snapshot: object) -> str:
+def snapshots(listing: object) -> dict[str, typing.Any]:
+    """Validate a complete workspaces-folder listing; plan newest and retention."""
+    if not isinstance(listing, list):
+        raise GwsError("listing must be an array of name/id records")
+    records = [
+        _snapshot_record(value) for value in typing.cast("list[object]", listing)
+    ]
+    names = [record["name"] for record in records]
+    ids = [record["id"] for record in records]
+    if len(set(names)) != len(names) or len(set(ids)) != len(ids):
+        raise GwsError("duplicate snapshot name or Drive ID")
+    generations = [_name_parts(name)[0] for name in names]
+    if len(set(generations)) != len(generations):
+        raise GwsError("duplicate snapshot generation")
+    ordered = sorted(records, key=operator.itemgetter("name"), reverse=True)
+    active = ordered[0] if ordered else None
+    return {
+        "active": active,
+        "generation": _name_parts(active["name"])[0] if active else None,
+        "sha256": _name_parts(active["name"])[1] if active else None,
+        "retain": [record["id"] for record in ordered[:KEEP_GENERATIONS]],
+        "trash": [record["id"] for record in ordered[KEEP_GENERATIONS:]],
+    }
+
+
+def next_generation(listing: object, now: datetime, expected: object) -> str:
     """Reject a changed active Drive snapshot before deriving a monotonic time."""
-    if not isinstance(snapshots, list):
-        raise GwsError("snapshots JSON must be an array of name/id records")
-    expected = (
-        _snapshot_record(expected_snapshot) if expected_snapshot is not None else None
-    )
-    known: set[str] = set()
-    newest = None
-    active = None
-    for value in typing.cast("list[object]", snapshots):
-        record = _snapshot_record(value)
-        name = record["name"]
-        match = SNAPSHOT_RE.fullmatch(name)
-        if not match:
-            continue
-        if name in known:
-            raise GwsError(f"duplicate snapshot filename: {name}")
-        known.add(name)
-        instant = _timestamp(match.group(1))
-        if newest is None or instant > newest:
-            newest = instant
-            active = record
-    if active != expected:
+    plan = snapshots(listing)
+    wanted = _snapshot_record(expected) if expected is not None else None
+    if plan["active"] != wanted:
         raise GwsError("active snapshot changed since restore or last commit")
     result = now.astimezone(UTC).replace(microsecond=0)
-    if newest is not None:
-        result = max(result, newest + timedelta(seconds=1))
+    if plan["generation"] is not None:
+        result = max(result, _timestamp(plan["generation"]) + timedelta(seconds=1))
     return result.strftime("%Y%m%dT%H%M%SZ")
 
 
-def _sheet_projection(
-    sheet: Path,
-) -> tuple[list[list[typing.Any]], dict[str, int]]:
-    raw: typing.Any = json.loads(sheet.read_text(encoding="utf-8"))
+def _text_bytes(path: Path, limit: int = MAX_ENTRY) -> bytes:
+    content = _read_regular(path, limit, "workspace file")
+    _check_text(content)
+    return content
+
+
+def _check_text(content: bytes) -> None:
+    text = content.decode("utf-8")
+    if any(ord(char) < CONTROL_LIMIT and char not in "\t\r\n" for char in text):
+        raise GwsError("unsupported binary/control content")
+
+
+def _safe_path(name: str) -> bool:
+    parts = name.split("/")
+    return (
+        len(parts) > 1
+        and parts[0] in {"internal", "output"}
+        and all(part not in {"", ".", ".."} for part in parts)
+        and "\\" not in name
+        and not any(ord(char) < CONTROL_LIMIT for char in name)
+    )
+
+
+def _workspace_files(workspace: Path) -> list[tuple[str, Path]]:
+    files: list[tuple[str, Path]] = []
+    for root in ("output", "internal"):
+        folder = workspace / root
+        if not folder.is_dir() or folder.is_symlink():
+            raise GwsError(f"workspace root must be a real directory: {root}")
+        for path in folder.rglob("*"):
+            if path.name.startswith(".tmp-") or (
+                path.name.endswith(".tmp") and path.name.startswith(".")
+            ):
+                continue
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                continue
+            if not stat.S_ISREG(mode):
+                raise GwsError(f"non-regular workspace entry: {path}")
+            files.append((path.relative_to(workspace).as_posix(), path))
+    files.sort()
+    if len(files) > MAX_FILES:
+        raise GwsError("too many workspace files")
+    return files
+
+
+def _payload(workspace: Path, generation: str) -> dict[str, typing.Any]:
+    _timestamp(generation)
+    files: list[dict[str, typing.Any]] = []
+    total = 0
+    for name, path in _workspace_files(workspace):
+        if not _safe_path(name):
+            raise GwsError("unsafe workspace path")
+        content = _text_bytes(path)
+        total += len(content)
+        if total > MAX_TOTAL:
+            raise GwsError("workspace exceeds size limit")
+        item: dict[str, typing.Any] = {
+            "path": name,
+            "size": len(content),
+            "sha256": _digest(content),
+            "text": content.decode("utf-8"),
+        }
+        if name.startswith(SNAPSHOT_MTIME_PREFIX):
+            item["mtime_ns"] = path.stat().st_mtime_ns
+        files.append(item)
+    return {"format": SNAPSHOT_FORMAT, "generation": generation, "files": files}
+
+
+def _compress(payload: dict[str, typing.Any]) -> bytes:
+    buffer = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0) as stream:
+        stream.write(_json_bytes(payload))
+    return buffer.getvalue()
+
+
+def pack(workspace: Path, generation: str, out_dir: Path) -> dict[str, typing.Any]:
+    """Write one immutable snapshot named after its generation and SHA-256."""
+    content = _compress(_payload(workspace, generation))
+    if len(content) > MAX_SNAPSHOT:
+        raise GwsError("compressed snapshot exceeds size limit")
+    digest = _digest(content)
+    name = f"workspace-{generation}-{digest}.json.gz"
+    path = out_dir / name
+    if path.exists() or path.is_symlink():
+        raise GwsError("refusing to overwrite a staged snapshot")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return {
+        "name": name,
+        "path": str(path.resolve()),
+        "generation": generation,
+        **file_reference(path),
+    }
+
+
+def _decode_snapshot(path: Path, name: str) -> dict[str, typing.Any]:
+    generation, digest = _name_parts(name)
+    content = _read_regular(path, MAX_SNAPSHOT, "snapshot")
+    if _digest(content) != digest:
+        raise GwsError("snapshot SHA-256 does not match its file name")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(content)) as stream:
+            raw = stream.read(MAX_PAYLOAD + 1)
+    except (OSError, EOFError, zlib.error) as exc:
+        raise GwsError("corrupt snapshot compression") from exc
+    if len(raw) > MAX_PAYLOAD:
+        raise GwsError("snapshot payload exceeds size limit")
+    try:
+        state: typing.Any = json.loads(raw, object_pairs_hook=_unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GwsError("invalid snapshot JSON") from exc
+    if (
+        not isinstance(state, dict)
+        or set(typing.cast("dict[str, typing.Any]", state))
+        != {"format", "generation", "files"}
+        or state["format"] != SNAPSHOT_FORMAT
+        or state["generation"] != generation
+        or not isinstance(state["files"], list)
+    ):
+        raise GwsError("invalid snapshot schema or generation")
+    state = typing.cast("dict[str, typing.Any]", state)
+    files = typing.cast("list[typing.Any]", state["files"])
+    if len(files) > MAX_FILES:
+        raise GwsError("too many workspace files")
+    seen: set[str] = set()
+    total = 0
+    for raw_item in files:
+        _check_item(raw_item, seen)
+        item = typing.cast("dict[str, typing.Any]", raw_item)
+        total += item["size"]
+        if total > MAX_TOTAL:
+            raise GwsError("workspace exceeds size limit")
+    return state
+
+
+def _check_item(raw_item: object, seen: set[str]) -> None:
+    if not isinstance(raw_item, dict):
+        raise GwsError("invalid snapshot file entry")
+    item = typing.cast("dict[str, typing.Any]", raw_item)
+    keys = {"path", "size", "sha256", "text"}
+    path = item.get("path")
+    if not isinstance(path, str) or not _safe_path(path):
+        raise GwsError("unsafe snapshot path")
+    if path.startswith(SNAPSHOT_MTIME_PREFIX):
+        keys.add("mtime_ns")
+    if set(item) != keys:
+        raise GwsError(f"invalid snapshot file entry: {path}")
+    stamp = item.get("mtime_ns", 0)
+    if (
+        not isinstance(stamp, int)
+        or isinstance(stamp, bool)
+        or not 0 <= stamp < MAX_MTIME_NS
+    ):
+        raise GwsError(f"invalid snapshot mtime: {path}")
+    prefixes = {
+        "/".join(path.split("/")[:end]) for end in range(1, path.count("/") + 1)
+    }
+    if (
+        path in seen
+        or prefixes & seen
+        or any(other.startswith(f"{path}/") for other in seen)
+    ):
+        raise GwsError(f"conflicting snapshot path: {path}")
+    seen.add(path)
+    if not isinstance(item["text"], str):
+        raise GwsError(f"invalid snapshot text: {path}")
+    content = item["text"].encode("utf-8")
+    _check_text(content)
+    if item["size"] != len(content) or item["sha256"] != _digest(content):
+        raise GwsError(f"snapshot file digest mismatch: {path}")
+
+
+def restore(snapshot: Path, name: str, workspace: Path) -> dict[str, typing.Any]:
+    """Restore a verified snapshot download into a new local workspace."""
+    state = _decode_snapshot(snapshot, name)
+    if workspace.exists() or workspace.is_symlink():
+        raise GwsError("restore destination must not exist")
+    workspace.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(dir=workspace.parent, prefix=".tmp-restore-"))
+    try:
+        for root in ("output", "internal"):
+            (stage / root).mkdir()
+        for item in state["files"]:
+            path = stage / item["path"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(item["text"].encode("utf-8"))
+            if "mtime_ns" in item:
+                stamp = item["mtime_ns"]
+                os.utime(path, ns=(stamp, stamp))
+                if path.stat().st_mtime_ns != stamp:
+                    raise GwsError("restored snapshot mtime precision mismatch")
+        if workspace.exists() or workspace.is_symlink():
+            raise GwsError("restore destination already exists")
+        stage.rename(workspace)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    return {
+        "generation": state["generation"],
+        "file_count": len(state["files"]),
+        "sha256": _name_parts(name)[1],
+    }
+
+
+def workspace_changed(workspace: Path, committed: Path, name: str) -> bool:
+    """Compare the workspace with the last verified committed snapshot."""
+    state = _decode_snapshot(committed, name)
+    current = _payload(workspace, state["generation"])
+    return _json_bytes(current) != _json_bytes(state)
+
+
+def _sheet_rows(raw: object) -> list[list[typing.Any]]:
     rows_value: typing.Any = (
         typing.cast("dict[str, typing.Any]", raw).get("values")
         if isinstance(raw, dict)
@@ -190,6 +528,24 @@ def _sheet_projection(
     rows = typing.cast("list[list[typing.Any]]", raw_rows)
     if any(not isinstance(v, (str, int, float, bool)) for row in rows for v in row):
         raise GwsError("Sheet cells must be scalar values")
+    return rows
+
+
+def _sheet_csv_rows(path: Path) -> list[list[typing.Any]]:
+    content = _read_regular(path, MAX_TARGET_CSV, "Sheet CSV export")
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise GwsError("Sheet CSV export must be UTF-8") from exc
+    rows = list(csv.reader(io.StringIO(text, newline="")))
+    if not rows:
+        raise GwsError("Sheet input must be a non-empty array of value arrays")
+    return typing.cast("list[list[typing.Any]]", rows)
+
+
+def _sheet_projection(
+    rows: list[list[typing.Any]],
+) -> dict[str, int]:
     names = [str(value).strip() for value in rows[0]]
     if any(names.count(name) > 1 for name in FIELDS if name in names):
         raise GwsError("duplicate selected Sheet header")
@@ -201,7 +557,13 @@ def _sheet_projection(
             str(cell).strip() for cell in row[len(names) :]
         ):
             raise GwsError(f"Sheet row {row_number} has cells beyond the header")
-    return rows, index
+    return index
+
+
+def _cell(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
 
 
 def _write_projection(
@@ -214,7 +576,7 @@ def _write_projection(
             if not any(str(cell).strip() for cell in row):
                 continue
             writer.writerow([
-                str(row[index[name]])
+                _cell(row[index[name]])
                 if name in index and index[name] < len(row)
                 else ""
                 for name in FIELDS
@@ -245,9 +607,11 @@ def _load_core_targets(temp: Path, core_skill: Path) -> list[object]:
         sys.path.remove(str(scripts))
 
 
-def project(sheet: Path, destination: Path, core_skill: Path) -> int:
-    """Atomically project Connector values only after core CSV validation."""
-    rows, index = _sheet_projection(sheet)
+def project_rows(
+    rows: list[list[typing.Any]], destination: Path, core_skill: Path
+) -> int:
+    """Atomically project Spreadsheet rows only after core CSV validation."""
+    index = _sheet_projection(rows)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         dir=destination.parent, prefix=".tmp-", delete=False
@@ -260,6 +624,17 @@ def project(sheet: Path, destination: Path, core_skill: Path) -> int:
         return len(targets)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def project(sheet: Path, destination: Path, core_skill: Path) -> int:
+    """Project a Sheets ``get_values`` JSON response."""
+    raw: typing.Any = json.loads(sheet.read_text(encoding="utf-8"))
+    return project_rows(_sheet_rows(raw), destination, core_skill)
+
+
+def project_sheet_csv(source: Path, destination: Path, core_skill: Path) -> int:
+    """Project a Drive ``text/csv`` export of a Spreadsheet's first worksheet."""
+    return project_rows(_sheet_csv_rows(source), destination, core_skill)
 
 
 def project_csv(
@@ -296,6 +671,40 @@ def project_csv(
         return len(targets)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def context(
+    source: Path, output: Path, kind: str, *, drive_size: int | None = None
+) -> dict[str, typing.Any]:
+    """Validate one downloaded context source and write normalized LF UTF-8 text."""
+    if kind not in {"doc", "markdown"}:
+        raise GwsError("context kind must be doc or markdown")
+    if output.exists() or output.is_symlink():
+        raise GwsError("context output must not exist")
+    limit = MAX_CONTEXT_MARKDOWN + 3 if kind == "markdown" else MAX_SNAPSHOT
+    content = _read_regular(source, limit, "context source")
+    if kind == "markdown":
+        if drive_size is None:
+            raise GwsError("Markdown context requires Drive size metadata")
+        if len(content) != drive_size:
+            raise GwsError("Markdown context download size mismatch")
+        body = content.removeprefix(b"\xef\xbb\xbf")
+        if len(body) > MAX_CONTEXT_MARKDOWN:
+            raise GwsError("Markdown context exceeds 256 KiB")
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise GwsError("context must be UTF-8") from exc
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        raise GwsError("context is empty")
+    normalized = text.encode("utf-8")
+    if len(normalized) > MAX_CONTEXT_TEXT:
+        raise GwsError("normalized context exceeds 128 KiB")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("xb") as stream:
+        stream.write(normalized)
+    return {"path": str(output), "size": len(normalized), "sha256": _digest(normalized)}
 
 
 def folder_binding(
@@ -350,110 +759,6 @@ def binding_file(
     return {"size": len(content), "sha256": _digest(content), "binding": expected}
 
 
-def _workspace_files(workspace: Path) -> list[tuple[str, Path]]:
-    files: list[tuple[str, Path]] = []
-    for root in ("output", "internal"):
-        folder = workspace / root
-        if not folder.is_dir() or folder.is_symlink():
-            raise GwsError(f"workspace root must be a real directory: {root}")
-        for path in folder.rglob("*"):
-            if path.name.startswith(".tmp-") or (
-                path.name.endswith(".tmp") and path.name.startswith(".")
-            ):
-                continue
-            mode = path.lstat().st_mode
-            if stat.S_ISDIR(mode):
-                continue
-            if not stat.S_ISREG(mode):
-                raise GwsError(f"non-regular workspace entry: {path}")
-            files.append((path.relative_to(workspace).as_posix(), path))
-    files.sort()
-    if len(files) > MAX_FILES:
-        raise GwsError("too many workspace files")
-    return files
-
-
-def _json_bytes(value: object) -> bytes:
-    return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    ).encode("utf-8")
-
-
-def _text_bytes(path: Path, limit: int = MAX_ENTRY) -> bytes:
-    if path.is_symlink() or not path.is_file():
-        raise GwsError("text input must be a regular file")
-    with path.open("rb") as stream:
-        content = stream.read(limit + 1)
-    if len(content) > limit:
-        raise GwsError("text size limit exceeded")
-    text = content.decode("utf-8")
-    if any(ord(char) < CONTROL_LIMIT and char not in "\t\r\n" for char in text):
-        raise GwsError("unsupported binary/control content")
-    return content
-
-
-def _safe_path(name: str) -> bool:
-    parts = name.split("/")
-    return (
-        len(parts) > 1
-        and parts[0] in {"internal", "output"}
-        and all(part not in {"", ".", ".."} for part in parts)
-        and "\\" not in name
-        and not any(ord(char) < CONTROL_LIMIT for char in name)
-    )
-
-
-def _file_id(value: object) -> bool:
-    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,256}", value))
-
-
-def _unique_object(pairs: list[tuple[str, typing.Any]]) -> dict[str, typing.Any]:
-    result: dict[str, typing.Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise GwsError("duplicate JSON key")
-        result[key] = value
-    return result
-
-
-def retention(generations: Path) -> dict[str, list[str]]:
-    """Plan deletion only after verifying all generations in a complete listing.
-
-    Each record has name/id (manifest identity), manifest (local exact-ID
-    read-back), and readbacks (exact-ID JSON object chunk receipts).
-    The caller must revalidate the listing before deleting exact IDs.
-    """
-    records: typing.Any = json.loads(generations.read_bytes())
-    if not isinstance(records, list):
-        raise GwsError("generations must be an array")
-    records = typing.cast("list[dict[str, typing.Any]]", records)
-    identities = [
-        _snapshot_record({"name": row["name"], "id": row["id"]}) for row in records
-    ]
-    if len({row["id"] for row in identities}) != len(identities):
-        raise GwsError("duplicate manifest IDs")
-    next_generation(identities, datetime.now(UTC), _active(identities))
-    payloads: dict[str, set[str]] = {}
-    for row in records:
-        value = verify(Path(row["manifest"]), Path(row["readbacks"]))
-        protected_ids = set(value["ids"])
-        if row["name"] != f"workspace-{value['generation']}.json":
-            raise GwsError("manifest filename and generation mismatch")
-        payloads[row["id"]] = protected_ids
-    ordered = sorted(identities, key=operator.itemgetter("name"), reverse=True)
-    retained = {row["id"] for row in ordered[:3]}
-    discarded = {row["id"] for row in ordered[3:]}
-    protected = retained | set[str]().union(*(payloads[item] for item in retained))
-    removed = discarded | set[str]().union(*(payloads[item] for item in discarded))
-    if discarded & protected:
-        raise GwsError("manifest and payload IDs overlap")
-    return {"retain": sorted(retained), "delete": sorted(removed - protected)}
-
-
-def _active(records: list[dict[str, str]]) -> dict[str, str] | None:
-    return max(records, key=operator.itemgetter("name")) if records else None
-
-
 def _read_ledger(path: Path, reports_dir: Path) -> dict[str, typing.Any]:
     value: typing.Any = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
@@ -484,6 +789,7 @@ def _read_ledger(path: Path, reports_dir: Path) -> dict[str, typing.Any]:
 
 
 def ledger(path: Path, report: Path, record: bool) -> dict[str, typing.Any]:
+    """Check, and optionally record, verified delivery of one canonical report."""
     run_id = report.stem
     if not RUN_ID_RE.fullmatch(run_id) or report.suffix != ".md":
         raise GwsError("invalid report filename")
@@ -503,514 +809,29 @@ def ledger(path: Path, report: Path, record: bool) -> dict[str, typing.Any]:
         "run_id": run_id,
         "sha256": digest,
         "delivered": record or existing == digest,
+        "drive_name": f"Web Update Report — {run_id}.md",
+        "doc_name": f"Web Update Report — {run_id}",
+        **({} if record or existing == digest else file_reference(report)),
     }
-
-
-JSON_FORMAT = "wsum-json-1"
-JSON_MAX_STATE_BYTES = 64 * 1024
-JSON_INLINE_BYTES = 1024
-JSON_CHUNK_CHARS = 12 * 1024
-JSON_MAX_CHUNKS = 4096
-JSON_MAX_LINK_BYTES = 16 * 1024
-JSON_MAX_COMPRESSED = JSON_CHUNK_CHARS * JSON_MAX_CHUNKS
-
-
-def _json_load(path: Path, limit: int = MAX_MANIFEST) -> typing.Any:
-    return json.loads(_text_bytes(path, limit), object_pairs_hook=_unique_object)
-
-
-def _json_reference(raw: object) -> dict[str, typing.Any]:
-    """Check a content-addressed object's exact Drive ID, size and SHA-256."""
-    if not isinstance(raw, dict):
-        raise GwsError("invalid Drive chunk reference")
-    ref = typing.cast("dict[str, typing.Any]", raw)
-    if (
-        set(ref) != {"id", "size", "sha256"}
-        or not _file_id(ref["id"])
-        or type(ref["size"]) is not int
-        or not 0 < ref["size"] <= JSON_MAX_LINK_BYTES
-        or not isinstance(ref["sha256"], str)
-        or not SHA_RE.fullmatch(ref["sha256"])
-    ):
-        raise GwsError("invalid Drive chunk reference")
-    return ref
-
-
-def _json_state(path: Path, *, draft: bool = False) -> dict[str, typing.Any]:
-    """Parse the bounded, standalone current-state JSON checkpoint."""
-    raw = _json_load(path, JSON_MAX_STATE_BYTES)
-    if not isinstance(raw, dict):
-        raise GwsError("invalid JSON state")
-    state = typing.cast("dict[str, typing.Any]", raw)
-    files: object = state.get("files")
-    if (
-        set(state) != {"format", "generation", "files"}
-        or state["format"] != JSON_FORMAT
-        or not isinstance(state["generation"], str)
-        or not isinstance(files, list)
-    ):
-        raise GwsError("invalid JSON state header")
-    entries = typing.cast("list[object]", files)
-    if len(entries) > MAX_FILES:
-        raise GwsError("too many JSON state files")
-    _timestamp(state["generation"])
-    names: set[str] = set()
-    total = 0
-    for raw_item in entries:
-        if not isinstance(raw_item, dict):
-            raise GwsError("invalid JSON state file")
-        item = typing.cast("dict[str, typing.Any]", raw_item)
-        if (
-            (
-                set(item) - {"mtime_ns"} != {"path", "size", "sha256", "text"}
-                and set(item) - {"mtime_ns"} != {"path", "size", "sha256", "object"}
-            )
-            or not isinstance(item.get("path"), str)
-            or not _safe_path(item["path"])
-            or item["path"] in names
-            or type(item.get("size")) is not int
-            or not 0 <= item["size"] <= MAX_ENTRY
-            or not isinstance(item.get("sha256"), str)
-            or not SHA_RE.fullmatch(item["sha256"])
-            or (
-                "mtime_ns" in item
-                and (
-                    type(item["mtime_ns"]) is not int
-                    or not 0 <= item["mtime_ns"] <= 2**63 - 1
-                    or not item["path"].startswith("internal/state/snapshots/")
-                )
-            )
-        ):
-            raise GwsError("unsafe, duplicate or malformed JSON state file")
-        names.add(item["path"])
-        total += item["size"]
-        if "text" in item:
-            if not isinstance(item["text"], str):
-                raise GwsError("invalid inline state text")
-            content = item["text"].encode("utf-8")
-            if (
-                len(content) > JSON_INLINE_BYTES
-                or len(content) != item["size"]
-                or _digest(content) != item["sha256"]
-                or any(
-                    ord(char) < CONTROL_LIMIT and char not in "\t\r\n"
-                    for char in item["text"]
-                )
-                or item["path"].startswith("internal/state/snapshots/")
-            ):
-                raise GwsError("inline state mismatch")
-        else:
-            raw_object = item["object"]
-            if not isinstance(raw_object, dict):
-                raise GwsError("invalid external object")
-            obj = typing.cast("dict[str, typing.Any]", raw_object)
-            if (
-                set(obj) != ({"chunks"} if draft else {"chunks", "head"})
-                or type(obj["chunks"]) is not int
-                or not 1 <= obj["chunks"] <= JSON_MAX_CHUNKS
-            ):
-                raise GwsError("invalid external object metadata")
-            if not draft:
-                _json_reference(obj["head"])
-    if total > MAX_TOTAL or any(
-        "/".join(name.split("/")[:i]) in names
-        for name in names
-        for i in range(1, len(name.split("/")))
-    ):
-        raise GwsError("workspace size or path conflict")
-    return state
-
-
-def _workspace_changed(workspace: Path, manifest: Path) -> bool:
-    """Detect durable changes against the verified committed state."""
-    committed = _json_state(manifest)
-    saved = {item["path"]: item for item in committed["files"]}
-    current = _workspace_files(workspace)
-    if len(current) != len(saved):
-        return True
-    for name, path in current:
-        item = saved.get(name)
-        if item is None:
-            return True
-        content = _text_bytes(path)
-        if (
-            len(content) != item["size"]
-            or _digest(content) != item["sha256"]
-            or (
-                name.startswith("internal/state/snapshots/")
-                and path.stat().st_mtime_ns != item.get("mtime_ns")
-            )
-        ):
-            return True
-    return False
-
-
-def _stage_object_chunks(path: Path, content: bytes) -> int:
-    """Stage compressed immutable chunks once per distinct content digest."""
-    if path.exists():
-        return len(list(path.glob("[0-9][0-9][0-9][0-9].txt")))
-    path.mkdir()
-    encoded = base64.b64encode(gzip.compress(content, mtime=0)).decode("ascii")
-    fragments = [
-        encoded[index : index + JSON_CHUNK_CHARS]
-        for index in range(0, len(encoded), JSON_CHUNK_CHARS)
-    ]
-    if not 1 <= len(fragments) <= JSON_MAX_CHUNKS:
-        raise GwsError("object exceeds chunk limit")
-    for index, part in enumerate(fragments):
-        (path / f"{index:04d}.txt").write_text(part, encoding="ascii")
-    return len(fragments)
-
-
-def json_pack(
-    workspace: Path,
-    snapshot: Path,
-    generation: str,
-    *,
-    previous_manifest: Path | None = None,
-) -> dict[str, typing.Any]:
-    """Stage objects not already referenced by the verified previous state."""
-    _timestamp(generation)
-    reusable: dict[tuple[str, int], int] = {}
-    if previous_manifest is not None:
-        previous = _json_state(previous_manifest)
-        for old in previous["files"]:
-            if "object" in old:
-                key = (old["sha256"], old["size"])
-                count = old["object"]["chunks"]
-                if key in reusable and reusable[key] != count:
-                    raise GwsError("conflicting prior object chunk count")
-                reusable[key] = count
-    if snapshot.exists() or snapshot.is_symlink():
-        raise GwsError("refusing to overwrite staged state")
-    snapshot.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(dir=snapshot.parent, prefix=".tmp-state-"))
-    try:
-        (stage / "objects").mkdir()
-        files: list[dict[str, typing.Any]] = []
-        total = 0
-        for name, path in _workspace_files(workspace):
-            if not _safe_path(name):
-                raise GwsError("unsafe workspace path")
-            content = _text_bytes(path)
-            total += len(content)
-            if total > MAX_TOTAL:
-                raise GwsError("workspace exceeds size limit")
-            digest = _digest(content)
-            item: dict[str, typing.Any] = {
-                "path": name,
-                "size": len(content),
-                "sha256": digest,
-            }
-            if name.startswith("internal/state/snapshots/"):
-                item["mtime_ns"] = path.stat().st_mtime_ns
-            if len(content) <= JSON_INLINE_BYTES and not name.startswith(
-                "internal/state/snapshots/"
-            ):
-                item["text"] = content.decode("utf-8")
-            else:
-                object_dir = stage / "objects" / digest
-                count = reusable.get((digest, len(content)))
-                if count is None:
-                    count = _stage_object_chunks(object_dir, content)
-                item["object"] = {"chunks": count}
-            files.append(item)
-        state = {"format": JSON_FORMAT, "generation": generation, "files": files}
-        encoded = _json_bytes(state)
-        if len(encoded) > JSON_MAX_STATE_BYTES:
-            raise GwsError("current-state JSON exceeds connector transport bound")
-        (stage / "draft.json").write_bytes(encoded)
-        _json_state(stage / "draft.json", draft=True)
-        stage.rename(snapshot)
-        return state
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
-
-
-def json_link(
-    fragment: Path, next_json: Path, index: int, output: Path
-) -> dict[str, typing.Any]:
-    """Build one immutable JSON text fragment, tail to head."""
-    if index < 0 or output.exists() or output.is_symlink():
-        raise GwsError("invalid or existing linked chunk destination")
-    data = _text_bytes(fragment, JSON_CHUNK_CHARS).decode("ascii")
-    if not data or not all(
-        c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
-        for c in data
-    ):
-        raise GwsError("invalid encoded object fragment")
-    successor = _json_load(next_json, JSON_MAX_LINK_BYTES)
-    if successor is not None:
-        _json_reference(successor)
-    encoded = _json_bytes({"index": index, "data": data, "next": successor})
-    if len(encoded) > JSON_MAX_LINK_BYTES:
-        raise GwsError("object chunk exceeds connector text bound")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("xb") as stream:
-        stream.write(encoded)
-    return {"size": len(encoded), "sha256": _digest(encoded)}
-
-
-def _decode_compressed_object(encoded: str, item: dict[str, typing.Any]) -> bytes:
-    """Decode one size- and digest-bounded immutable object."""
-    if len(encoded) > JSON_MAX_COMPRESSED:
-        raise GwsError("compressed object exceeds size bound")
-    try:
-        compressed = base64.b64decode(encoded, validate=True)
-        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as zipped:
-            content = zipped.read(item["size"] + 1)
-            if zipped.read(1):
-                raise GwsError("oversized decompressed object")
-    except (OSError, EOFError, ValueError, binascii.Error) as exc:
-        raise GwsError("invalid compressed object") from exc
-    if len(content) != item["size"] or _digest(content) != item["sha256"]:
-        raise GwsError("external object size or SHA-256 mismatch")
-    content.decode("utf-8")
-    if any(byte < CONTROL_LIMIT and byte not in {9, 10, 13} for byte in content):
-        raise GwsError("unsupported control content")
-    return content
-
-
-def _staged_object_bytes(snapshot: Path, item: dict[str, typing.Any]) -> bytes:
-    """Reconstruct staged content from its compressed chunks, without raw copies."""
-    encoded = "".join(
-        _text_bytes(
-            snapshot / "objects" / item["sha256"] / f"{index:04d}.txt",
-            JSON_CHUNK_CHARS,
-        ).decode("ascii")
-        for index in range(item["object"]["chunks"])
-    )
-    return _decode_compressed_object(encoded, item)
-
-
-def _json_object_bytes(
-    item: dict[str, typing.Any],
-    receipt: dict[str, typing.Any],
-) -> tuple[bytes, set[str]]:
-    """Verify an entire hash-linked object using downloaded exact-ID text files."""
-    object_ref = item["object"]
-    count: int = object_ref["chunks"]
-    paths_raw = receipt.get("readbacks")
-    if not isinstance(paths_raw, dict):
-        raise GwsError("missing object readback map")
-    paths = typing.cast("dict[str, object]", paths_raw)
-    current: object = object_ref["head"]
-    seen: set[str] = set()
-    data: list[str] = []
-    for index in range(count):
-        ref = _json_reference(current)
-        file_id: str = ref["id"]
-        file_path = paths.get(file_id)
-        if file_id in seen or not isinstance(file_path, str):
-            raise GwsError("missing or cyclic exact-ID object chunk")
-        seen.add(file_id)
-        content = _text_bytes(Path(file_path), JSON_MAX_LINK_BYTES)
-        if len(content) != ref["size"] or _digest(content) != ref["sha256"]:
-            raise GwsError("object chunk readback mismatch")
-        raw = json.loads(content, object_pairs_hook=_unique_object)
-        if not isinstance(raw, dict):
-            raise GwsError("malformed object chunk")
-        record = typing.cast("dict[str, typing.Any]", raw)
-        if (
-            set(record) != {"index", "data", "next"}
-            or type(record["index"]) is not int
-            or record["index"] != index
-            or not isinstance(record["data"], str)
-            or not 0 < len(record["data"]) <= JSON_CHUNK_CHARS
-        ):
-            raise GwsError("malformed object chunk")
-        data.append(record["data"])
-        current = record["next"]
-        if index != count - 1:
-            _json_reference(current)
-        elif current is not None:
-            raise GwsError("extra object chunk after final index")
-    if set(paths) != seen:
-        raise GwsError("unexpected object chunk readbacks")
-    return _decode_compressed_object("".join(data), item), seen
-
-
-def _json_receipts(path: Path) -> dict[str, object]:
-    raw = _json_load(path)
-    if not isinstance(raw, dict):
-        raise GwsError("object receipts must be a map")
-    return typing.cast("dict[str, object]", raw)
-
-
-def _json_check_commit_receipts(
-    state: dict[str, typing.Any],
-    uploads: dict[str, object],
-    snapshot: Path | None = None,
-) -> dict[str, int]:
-    """Authenticate new chunks or inherit a verified previous manifest reference."""
-    wanted = {item["sha256"] for item in state["files"] if "object" in item}
-    if set(uploads) != wanted:
-        raise GwsError("missing or unexpected object receipts")
-    new_count = 0
-    reused_count = 0
-    for item in state["files"]:
-        if "object" not in item:
-            continue
-        raw_receipt = uploads[item["sha256"]]
-        if not isinstance(raw_receipt, dict):
-            raise GwsError("invalid object receipt")
-        receipt = typing.cast("dict[str, typing.Any]", raw_receipt)
-        head = _json_reference(receipt.get("head"))
-        previous_head = item["object"].get("head")
-        if previous_head is not None and previous_head != head:
-            raise GwsError("committed object reference changed")
-        item["object"]["head"] = head
-        if set(receipt) == {"head", "readbacks"}:
-            content, _ = _json_object_bytes(item, receipt)
-            if snapshot is not None and _staged_object_bytes(snapshot, item) != content:
-                raise GwsError("staged object changed during transfer")
-            new_count += 1
-        elif set(receipt) == {"head", "previous_manifest"}:
-            previous_path = receipt["previous_manifest"]
-            if not isinstance(previous_path, str):
-                raise GwsError("invalid reused object source manifest")
-            previous = _json_state(Path(previous_path))
-            if previous["generation"] >= state["generation"]:
-                raise GwsError("reused object must predate the new generation")
-            match = any(
-                old["sha256"] == item["sha256"]
-                and old["size"] == item["size"]
-                and old.get("object") == item["object"]
-                for old in previous["files"]
-            )
-            if not match:
-                raise GwsError("reused object is not in prior verified manifest")
-            if snapshot is not None:
-                staged = snapshot / "objects" / item["sha256"]
-                if staged.exists() or staged.is_symlink():
-                    raise GwsError("reused object must not stage chunks")
-            reused_count += 1
-        else:
-            raise GwsError("invalid object receipt mode")
-    return {"new_objects": new_count, "reused_objects": reused_count}
-
-
-def json_prepare(
-    snapshot: Path, receipts: Path, destination: Path
-) -> dict[str, typing.Any]:
-    """Create a bounded state manifest from new readbacks or verified old refs."""
-    state = _json_state(snapshot / "draft.json", draft=True)
-    counts = _json_check_commit_receipts(
-        state, _json_receipts(receipts), snapshot=snapshot
-    )
-    if destination.exists() or destination.is_symlink():
-        raise GwsError("refusing to overwrite state manifest")
-    encoded = _json_bytes(state)
-    if len(encoded) > JSON_MAX_STATE_BYTES:
-        raise GwsError("final state JSON exceeds connector transport bound")
-    with destination.open("xb") as output:
-        output.write(encoded)
-    _json_state(destination)
-    return {"sha256": _digest(encoded), "size": len(encoded), **counts}
-
-
-def json_verify_commit(manifest: Path, receipts: Path) -> dict[str, typing.Any]:
-    """Verify a just-uploaded manifest without redownloading reused objects.
-
-    The caller has already verified the manifest's exact-ID Drive readback
-    against the locally prepared bytes. Reused references must originate in
-    a previously downloaded, verified, and committed state manifest.
-    """
-    state = _json_state(manifest)
-    counts = _json_check_commit_receipts(state, _json_receipts(receipts))
-    return {
-        "generation": state["generation"],
-        "file_count": len(state["files"]),
-        "size": manifest.stat().st_size,
-        "sha256": _digest(manifest.read_bytes()),
-        **counts,
-    }
-
-
-def _json_verified(
-    manifest: Path, readbacks: Path
-) -> tuple[dict[str, typing.Any], dict[str, bytes], set[str]]:
-    state = _json_state(manifest)
-    all_maps = _json_receipts(readbacks)
-    wanted = {item["sha256"] for item in state["files"] if "object" in item}
-    if set(all_maps) != wanted:
-        raise GwsError("incomplete object readback map")
-    contents: dict[str, bytes] = {}
-    ids: set[str] = set()
-    for item in state["files"]:
-        if "text" in item:
-            contents[item["path"]] = item["text"].encode("utf-8")
-        else:
-            raw_receipt = all_maps[item["sha256"]]
-            if not isinstance(raw_receipt, dict):
-                raise GwsError("invalid object readback")
-            receipt = typing.cast("dict[str, typing.Any]", raw_receipt)
-            if set(receipt) != {"head", "readbacks"}:
-                raise GwsError("invalid object readback")
-            if _json_reference(receipt["head"]) != item["object"]["head"]:
-                raise GwsError("object reference changed after commit")
-            content, object_ids = _json_object_bytes(item, receipt)
-            contents[item["path"]] = content
-            ids.update(object_ids)
-    return state, contents, ids
-
-
-def verify(manifest: Path, readbacks: Path) -> dict[str, typing.Any]:
-    """Verify every referenced object and return exact protected Drive IDs."""
-    state, contents, ids = _json_verified(manifest, readbacks)
-    return {
-        "generation": state["generation"],
-        "file_count": len(contents),
-        "size": manifest.stat().st_size,
-        "sha256": _digest(manifest.read_bytes()),
-        "ids": sorted(ids),
-    }
-
-
-def restore(manifest: Path, readbacks: Path, workspace: Path) -> dict[str, typing.Any]:
-    """Restore a verified current-format workspace into a new directory."""
-    state, contents, _ = _json_verified(manifest, readbacks)
-    if workspace.exists() or workspace.is_symlink():
-        raise GwsError("restore destination must not exist")
-    workspace.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(dir=workspace.parent, prefix=".tmp-restore-"))
-    try:
-        for root in ("output", "internal"):
-            (stage / root).mkdir()
-        for item in state["files"]:
-            path = stage / item["path"]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(contents[item["path"]])
-            if "mtime_ns" in item:
-                stamp = item["mtime_ns"]
-                os.utime(path, ns=(stamp, stamp))
-                if path.stat().st_mtime_ns != stamp:
-                    raise GwsError("restored snapshot mtime precision mismatch")
-        if workspace.exists() or workspace.is_symlink():
-            raise GwsError("restore destination already exists")
-        stage.rename(workspace)
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
-    return {"generation": state["generation"], "file_count": len(contents)}
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    p = commands.add_parser("transfer-encode")
+    p = commands.add_parser("file-ref")
     p.add_argument("--file", type=Path, required=True)
-    p = commands.add_parser("transfer-text")
+    p = commands.add_parser("verify-download")
     p.add_argument("--file", type=Path, required=True)
-    p = commands.add_parser("transfer-decode")
-    p.add_argument("--base64-file", type=Path, required=True)
-    p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--size", type=int, required=True)
     p.add_argument("--sha256")
+    p.add_argument("--size", type=int)
+    p.add_argument("--expected", type=Path)
+    p = commands.add_parser("verify-doc")
+    p.add_argument("--file", type=Path, required=True)
+    p.add_argument("--expected", type=Path, required=True)
     p = commands.add_parser("project")
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--sheet-json", type=Path)
+    source.add_argument("--sheet-csv", type=Path)
     source.add_argument("--csv", type=Path)
     source.add_argument("--drive-csv", type=Path)
     p.add_argument("--drive-size", type=int)
@@ -1021,42 +842,32 @@ def _parser() -> argparse.ArgumentParser:
         default=Path(__file__).resolve().parents[1],
         help="skill root bundling scripts/workspace.py (default: this skill)",
     )
+    p = commands.add_parser("context")
+    p.add_argument("--file", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--kind", choices=("doc", "markdown"), required=True)
+    p.add_argument("--drive-size", type=int)
     p = commands.add_parser("folder-binding")
     p.add_argument("--file", type=Path, required=True)
     p.add_argument("--parent-id", required=True)
     p.add_argument("--workspaces-id", required=True)
     p.add_argument("--reports-id", required=True)
     p.add_argument("--create", action="store_true")
+    p = commands.add_parser("snapshots")
+    p.add_argument("--listing", type=Path, required=True)
     p = commands.add_parser("next-generation")
-    p.add_argument("--snapshots-json", type=Path, required=True)
-    p.add_argument("--expected-snapshot-json", type=Path, required=True)
+    p.add_argument("--listing", type=Path, required=True)
+    p.add_argument("--expected", type=Path, required=True)
     p.add_argument("--workspace", type=Path)
-    p.add_argument("--manifest", type=Path)
-    p = commands.add_parser("json-pack")
+    p.add_argument("--committed", type=Path)
+    p = commands.add_parser("pack")
     p.add_argument("--workspace", type=Path, required=True)
-    p.add_argument("--snapshot", type=Path, required=True)
     p.add_argument("--generation", required=True)
-    p.add_argument("--previous-manifest", type=Path)
-    p = commands.add_parser("json-link")
-    p.add_argument("--fragment", type=Path, required=True)
-    p.add_argument("--next-json", type=Path, required=True)
-    p.add_argument("--index", type=int, required=True)
-    p.add_argument("--output", type=Path, required=True)
-    p = commands.add_parser("json-prepare")
+    p.add_argument("--out-dir", type=Path, required=True)
+    p = commands.add_parser("restore")
     p.add_argument("--snapshot", type=Path, required=True)
-    p.add_argument("--receipts", type=Path, required=True)
-    p.add_argument("--manifest", type=Path, required=True)
-    p = commands.add_parser("json-verify-commit")
-    p.add_argument("--manifest", type=Path, required=True)
-    p.add_argument("--receipts", type=Path, required=True)
-    for command in ("verify", "restore"):
-        p = commands.add_parser(command)
-        p.add_argument("--manifest", type=Path, required=True)
-        p.add_argument("--readbacks", type=Path, required=True)
-        if command == "restore":
-            p.add_argument("--workspace", type=Path, required=True)
-    p = commands.add_parser("retention")
-    p.add_argument("--generations", type=Path, required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--workspace", type=Path, required=True)
     p = commands.add_parser("ledger-validate")
     p.add_argument("--ledger", type=Path, required=True)
     p.add_argument("--reports-dir", type=Path, required=True)
@@ -1067,87 +878,85 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _project_command(args: argparse.Namespace) -> dict[str, int]:
+    if args.drive_csv is None and args.drive_size is not None:
+        raise GwsError("Drive CSV metadata requires --drive-csv")
+    if args.drive_csv is not None and args.drive_size is None:
+        raise GwsError("Drive CSV requires --drive-size")
+    if args.sheet_json is not None:
+        count = project(args.sheet_json, args.targets, args.core_skill_dir)
+    elif args.sheet_csv is not None:
+        count = project_sheet_csv(args.sheet_csv, args.targets, args.core_skill_dir)
+    else:
+        count = project_csv(
+            args.drive_csv if args.drive_csv is not None else args.csv,
+            args.targets,
+            args.core_skill_dir,
+            drive_size=args.drive_size,
+        )
+    return {"target_groups": count}
+
+
+def _next_generation_command(args: argparse.Namespace) -> dict[str, typing.Any]:
+    listing = _load_json(args.listing, MAX_SNAPSHOT, "listing")
+    expected = _load_json(args.expected, MAX_BINDING_BYTES, "expected snapshot")
+    generation = next_generation(listing, datetime.now(UTC), expected)
+    info: dict[str, typing.Any] = {"generation": generation}
+    if args.workspace is None:
+        if args.committed is not None:
+            raise GwsError("--committed requires --workspace")
+        return info
+    if expected is None:
+        if args.committed is not None:
+            raise GwsError("--committed requires an expected snapshot")
+        info["changed"] = True
+        return info
+    if args.committed is None:
+        raise GwsError("--workspace with an expected snapshot requires --committed")
+    info["changed"] = workspace_changed(
+        args.workspace, args.committed, _snapshot_record(expected)["name"]
+    )
+    return info
+
+
+_HANDLERS: dict[str, typing.Callable[[argparse.Namespace], object]] = {
+    "file-ref": lambda args: file_reference(args.file),
+    "verify-download": lambda args: verify_download(
+        args.file, sha256=args.sha256, size=args.size, expected=args.expected
+    ),
+    "verify-doc": lambda args: verify_doc(args.file, args.expected),
+    "project": _project_command,
+    "context": lambda args: context(
+        args.file, args.output, args.kind, drive_size=args.drive_size
+    ),
+    "folder-binding": lambda args: binding_file(
+        args.file,
+        args.parent_id,
+        args.workspaces_id,
+        args.reports_id,
+        create=args.create,
+    ),
+    "snapshots": lambda args: snapshots(
+        _load_json(args.listing, MAX_SNAPSHOT, "listing")
+    ),
+    "next-generation": _next_generation_command,
+    "pack": lambda args: pack(args.workspace, args.generation, args.out_dir),
+    "restore": lambda args: restore(args.snapshot, args.name, args.workspace),
+    "ledger-validate": lambda args: {
+        "valid": True,
+        "report_count": len(_read_ledger(args.ledger, args.reports_dir)["reports"]),
+    },
+    "ledger": lambda args: ledger(args.ledger, args.report, args.record),
+}
+
+
 def main() -> None:
+    """Run one helper command and print its JSON result."""
     parser = _parser()
     args = parser.parse_args()
     try:
-        if args.command == "transfer-encode":
-            result = transfer_encode(args.file)
-        elif args.command == "transfer-text":
-            result = transfer_text(args.file)
-        elif args.command == "transfer-decode":
-            result = transfer_decode(
-                args.base64_file, args.output, args.size, args.sha256
-            )
-        elif args.command == "project":
-            if args.drive_csv is None and args.drive_size is not None:
-                raise GwsError("Drive CSV metadata requires --drive-csv")
-            if args.drive_csv is not None and args.drive_size is None:
-                raise GwsError("Drive CSV requires --drive-size")
-            result = {
-                "target_groups": (
-                    project(args.sheet_json, args.targets, args.core_skill_dir)
-                    if args.sheet_json is not None
-                    else project_csv(
-                        args.drive_csv if args.drive_csv is not None else args.csv,
-                        args.targets,
-                        args.core_skill_dir,
-                        drive_size=args.drive_size,
-                    )
-                )
-            }
-        elif args.command == "folder-binding":
-            result = binding_file(
-                args.file,
-                args.parent_id,
-                args.workspaces_id,
-                args.reports_id,
-                create=args.create,
-            )
-        elif args.command == "next-generation":
-            generation = next_generation(
-                json.loads(args.snapshots_json.read_text()),
-                datetime.now(UTC),
-                json.loads(args.expected_snapshot_json.read_text()),
-            )
-            generation_info: dict[str, str | bool] = {
-                "generation": generation,
-                "filename": f"workspace-{generation}.json",
-            }
-            if args.workspace is None:
-                if args.manifest is not None:
-                    raise GwsError("--manifest requires --workspace")
-            else:
-                generation_info["changed"] = (
-                    args.manifest is None
-                    or _workspace_changed(args.workspace, args.manifest)
-                )
-            result = generation_info
-        elif args.command == "json-pack":
-            result = json_pack(
-                args.workspace,
-                args.snapshot,
-                args.generation,
-                previous_manifest=args.previous_manifest,
-            )
-        elif args.command == "json-link":
-            result = json_link(args.fragment, args.next_json, args.index, args.output)
-        elif args.command == "json-prepare":
-            result = json_prepare(args.snapshot, args.receipts, args.manifest)
-        elif args.command == "json-verify-commit":
-            result = json_verify_commit(args.manifest, args.receipts)
-        elif args.command == "verify":
-            result = verify(args.manifest, args.readbacks)
-        elif args.command == "restore":
-            result = restore(args.manifest, args.readbacks, args.workspace)
-        elif args.command == "retention":
-            result = retention(args.generations)
-        elif args.command == "ledger-validate":
-            value = _read_ledger(args.ledger, args.reports_dir)
-            result = {"valid": True, "report_count": len(value["reports"])}
-        else:
-            result = ledger(args.ledger, args.report, args.record)
-        print(json.dumps(result, sort_keys=True))
+        result = _HANDLERS[args.command](args)
+        print(json.dumps(result, sort_keys=True, ensure_ascii=False))
     except (
         OSError,
         ValueError,
