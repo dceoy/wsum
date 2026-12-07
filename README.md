@@ -7,9 +7,9 @@ Local-first Agent Skills for monitoring public web pages, PDFs, and feeds, resea
 | Goal                                               | Invoke                                                           | Required skills |
 | -------------------------------------------------- | ---------------------------------------------------------------- | --------------- |
 | Monitor targets and create reports locally         | [`web-update-report`](skills/web-update-report/SKILL.md)         | Report          |
-| Restore state and deliver reports via Google Drive | [`web-update-report-gws`](skills/web-update-report-gws/SKILL.md) | Both            |
+| Restore state and deliver reports via Google Drive | [`web-update-report-gws`](skills/web-update-report-gws/SKILL.md) | GWS             |
 
-`web-update-report` bundles the deterministic monitoring core (`scripts/workspace.py`, `scripts/monitor.py`) and includes research and drafting for material changes. The former standalone `web-update-monitor` skill is merged into it; uninstall `web-update-monitor` and use `web-update-report` instead. Install each required skill separately from the [packaging workflow](https://github.com/dceoy/wsum/actions/workflows/agent-skills-package.yml?query=branch%3Amain), or use this checkout's `.agents/skills/` discovery links (`.claude/skills/` points to them). Invoke only the chosen entrypoint.
+`web-update-report` bundles the deterministic monitoring core (`scripts/workspace.py`, `scripts/monitor.py`) and includes research and drafting for material changes. The former standalone `web-update-monitor` skill is merged into it; uninstall `web-update-monitor` and use `web-update-report` instead. Each skill is self-contained (`web-update-report-gws` bundles its own copy of the core); install only the chosen skill from the [packaging workflow](https://github.com/dceoy/wsum/actions/workflows/agent-skills-package.yml?query=branch%3Amain), or use this checkout's `.agents/skills/` discovery links (`.claude/skills/` points to them). Invoke only the chosen entrypoint.
 
 ## Quick start
 
@@ -45,7 +45,7 @@ Only one external `Context source:` is supported (a local Markdown file); inline
 
 ### Google Workspace reporting (optional)
 
-Install both skills and invoke:
+Install `web-update-report-gws` (it bundles its own copy of the core) and invoke:
 
 ```text
 /web-update-report-gws
@@ -53,7 +53,7 @@ Targets: <LOCAL_CSV_OR_DRIVE_CSV_OR_GOOGLE_SHEET>
 Output: <EXISTING_DEDICATED_DRIVE_FOLDER>
 ```
 
-The wrapper restores small JSON checkpoints and content-addressed page objects, validates the current target table, invokes the local workflow, checkpoints core operations, and delivers **completed** Markdown reports through Drive. Unchanged large objects are reused across checkpoints, and only new objects are chunked for textContent transport. Optional context is one explicit Google Doc/Drive Markdown `Context source:`; inline context and local Markdown paths are **not** supported by this wrapper.
+The wrapper restores small JSON checkpoints and content-addressed page objects, validates the current target table, runs its bundled monitor/research/finalize workflow, checkpoints core operations, and delivers **completed** Markdown reports through Drive. Unchanged large objects are reused across checkpoints, and only new objects are chunked for textContent transport. Optional context is one explicit Google Doc/Drive Markdown `Context source:`; inline context and local Markdown paths are **not** supported by this wrapper.
 
 See the [GWS Skill](skills/web-update-report-gws/SKILL.md) and [Claude Code Routines runbook](docs/claude-code-routines.md) for folder binding, JSON state/Drive textContent transport, exact-byte verification, recovery, and limits. Legacy `wsum-text-1` folders require external migration or a fresh workspace. **Live Cowork/Routines connector round trips remain unverified**; offline connector tests are not an operational guarantee.
 
@@ -63,10 +63,10 @@ See the [GWS Skill](skills/web-update-report-gws/SKILL.md) and [Claude Code Rout
 flowchart LR
     CSV["Local targets CSV"] --> LOCAL["web-update-report"]
     GCSV["Drive CSV / Google Sheet"] --> GWS["web-update-report-gws"]
-    GWS -->|"Restore + validate"| LOCAL
-    LOCAL --> MON["Bundled core: check / pending"]
+    GWS -->|"Restore + validate"| MON
+    LOCAL --> MON["Bundled core (copy in each skill): check / pending"]
     MON -->|"Changed / resumed review"| REVIEW{"Material?"}
-    REVIEW -->|Yes| RESEARCH["Research within web-update-report"]
+    REVIEW -->|Yes| RESEARCH["Research within the invoked skill"]
     REVIEW -->|No| FINAL["Core finalize"]
     RESEARCH -->|"Cited section"| FINAL
     FINAL -->|"Material only"| MD["output/report/<run-id>.md"]

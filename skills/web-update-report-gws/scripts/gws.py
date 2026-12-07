@@ -1015,7 +1015,12 @@ def _parser() -> argparse.ArgumentParser:
     source.add_argument("--drive-csv", type=Path)
     p.add_argument("--drive-size", type=int)
     p.add_argument("--targets", type=Path, required=True)
-    p.add_argument("--core-skill-dir", type=Path, required=True)
+    p.add_argument(
+        "--core-skill-dir",
+        type=Path,
+        default=Path(__file__).resolve().parents[1],
+        help="skill root bundling scripts/workspace.py (default: this skill)",
+    )
     p = commands.add_parser("folder-binding")
     p.add_argument("--file", type=Path, required=True)
     p.add_argument("--parent-id", required=True)
