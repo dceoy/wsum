@@ -13,7 +13,11 @@ updates:
         patterns:
           - '*'
   - package-ecosystem: pip
-    directory: /skills/web-update-report
+    # Both skills bundle identical requirements.txt files (see
+    # tests/test_bundled_core.py), so bump them together in one PR.
+    directories:
+      - /skills/web-update-report
+      - /skills/web-update-report-gws
     schedule:
       interval: daily
     cooldown:
@@ -21,17 +25,7 @@ updates:
     open-pull-requests-limit: 10
     groups:
       pip-dependencies:
-        patterns:
-          - '*'
-  - package-ecosystem: pip
-    directory: /skills/web-update-report-gws
-    schedule:
-      interval: daily
-    cooldown:
-      default-days: 7
-    open-pull-requests-limit: 10
-    groups:
-      pip-dependencies:
+        group-by: dependency-name
         patterns:
           - '*'
   - package-ecosystem: uv
