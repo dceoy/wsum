@@ -176,9 +176,14 @@ this profile, `exportMimeType: text/markdown` behaviour beyond the tested
 constructs, large workspaces near the size limits, and concurrent writers.
 Web fetch reaches only hosts its own policy allows; in the probe,
 `raw.githubusercontent.com`, `pypi.org` and `github.com` worked, while
-`docs.python.org`, `w3.org`, `arxiv.org` and `example.com` failed. Large
-pages may come back truncated or summarized by the fetch model, so verbatim
-snapshots are only guaranteed for small or plain-text pages. A refused or
+`docs.python.org`, `w3.org`, `arxiv.org` and `example.com` failed. Web fetch
+text is model-mediated and **not reliably verbatim**: a 96-character
+plain-text page came back verbatim, but the same page at 205 characters came
+back as a summary (the fetcher cited quote limits for sources that are not
+pre-approved), and a large page was truncated. Snapshots and diffs therefore
+compare fetch output, not source bytes; record a summarized or truncated read
+as such in the review and the report's limitations, and never replace it with
+text from memory. A refused or
 partial fetch is a target error or an incomplete review, never a silent
 success. Never change, disable, or work around the container's proxy or
 network policy.

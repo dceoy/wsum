@@ -143,10 +143,14 @@ files, and records them with core `ingest`; newly added links come back as
   `pypi.org` and `github.com` worked; `docs.python.org`, `w3.org`, `arxiv.org`
   and `example.com` failed with a lookup error. A refused fetch is a target
   error and leaves the baseline unchanged.
-- A small plain-text page came back verbatim. HTML is converted to Markdown,
-  and a large page was truncated and partly summarized by the fetch model, so
-  verbatim snapshots are only reliable for small or plain-text pages; a
-  truncated read must be flagged in the review.
+- Fetch text is model-mediated and not reliably verbatim. A 96-character
+  plain-text page came back verbatim, but the same page at 205 characters
+  came back as a summary (the fetcher cited quote limits for sources that are
+  not pre-approved), HTML is converted to Markdown, and a large page was
+  truncated. Snapshots compare fetch output, not source bytes, so a
+  summarized or truncated read must be flagged in the review and the report.
+  In the live run the change was still detected and reported, with the
+  summary noted under limitations.
 - Web fetch caches a URL for about 15 minutes, so a change made within that
   window is seen on a later run, not the current one.
 
