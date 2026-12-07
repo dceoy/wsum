@@ -7,9 +7,9 @@ Local-first Agent Skills for monitoring public web pages, PDFs, and feeds, resea
 | Goal                                               | Invoke                                                           | Required skills |
 | -------------------------------------------------- | ---------------------------------------------------------------- | --------------- |
 | Monitor targets and create reports locally         | [`web-update-report`](skills/web-update-report/SKILL.md)         | Report          |
-| Restore state and deliver reports via Google Drive | [`web-update-report-gws`](skills/web-update-report-gws/SKILL.md) | Both            |
+| Self-contained: restore state and deliver reports via Google Drive | [`web-update-report-gws`](skills/web-update-report-gws/SKILL.md) | Both            |
 
-`web-update-report` bundles the deterministic monitoring core (`scripts/workspace.py`, `scripts/monitor.py`) and includes research and drafting for material changes. The former standalone `web-update-monitor` skill is merged into it; uninstall `web-update-monitor` and use `web-update-report` instead. Install each required skill separately from the [packaging workflow](https://github.com/dceoy/wsum/actions/workflows/agent-skills-package.yml?query=branch%3Amain), or use this checkout's `.agents/skills/` discovery links (`.claude/skills/` points to them). Invoke only the chosen entrypoint.
+`web-update-report` bundles the deterministic monitoring core (`scripts/workspace.py`, `scripts/monitor.py`) and includes research and drafting for material changes. The former standalone `web-update-monitor` skill is merged into it; uninstall `web-update-monitor` and use `web-update-report` instead. Each skill is self-contained (`web-update-report-gws` bundles its own copy of the core); install only the chosen skill from the [packaging workflow](https://github.com/dceoy/wsum/actions/workflows/agent-skills-package.yml?query=branch%3Amain), or use this checkout's `.agents/skills/` discovery links (`.claude/skills/` points to them). Invoke only the chosen entrypoint.
 
 ## Quick start
 

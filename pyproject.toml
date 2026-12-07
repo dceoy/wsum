@@ -77,7 +77,31 @@ ignore = [
   "too-many-return-statements",  # state outcomes map directly to returned actions
   "too-many-statements-in-try-clause",  # atomic pending writes stay in one transaction
 ]
+"skills/web-update-report-gws/scripts/workspace.py" = [
+  "complex-structure",  # explicit filesystem safety branches stay visible
+  "docstring-missing-returns",  # concise helper docstrings are sufficient here
+  "docstring-missing-exception",  # errors are represented by WorkspaceError messages
+  "f-string-in-exception",  # CSV validation errors are intentionally contextual
+  "implicit-namespace-package",  # skill scripts are executable helpers, not a package
+  "print",  # CLI writes its JSON result to stdout/stderr
+  "private-member-access",  # facade reuses monitor CLI defaults through its parser
+  "raise-vanilla-args",  # WorkspaceError messages are defined at the decision site
+  "raw-string-in-exception",  # CLI errors are intentionally direct literal messages
+  "too-many-branches",  # local filesystem safety checks are intentionally explicit
+  "too-many-return-statements",  # state outcomes map directly to returned actions
+  "too-many-statements-in-try-clause",  # atomic pending writes stay in one transaction
+]
 "skills/web-update-report/scripts/monitor.py" = [
+  "any-type",  # Any is required at urllib callback boundaries
+  "blind-except",  # urllib exposes heterogeneous transport failures
+  "docstring-missing-returns",  # concise helper docstrings are sufficient here
+  "docstring-missing-exception",  # error details are represented by MonitorError messages
+  "raw-string-in-exception",   # CLI errors are intentionally direct literal messages
+  "implicit-namespace-package",  # skill scripts are executable helpers, not a Python package
+  "magic-value-comparison", # protocol constants such as HTTP ports are self-explanatory
+  "print",    # CLI writes its JSON result to stdout/stderr
+]
+"skills/web-update-report-gws/scripts/monitor.py" = [
   "any-type",  # Any is required at urllib callback boundaries
   "blind-except",  # urllib exposes heterogeneous transport failures
   "docstring-missing-returns",  # concise helper docstrings are sufficient here

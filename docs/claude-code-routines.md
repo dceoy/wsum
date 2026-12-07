@@ -1,8 +1,7 @@
 # Claude Code Routines: Google Workspace runbook
 
-Use `web-update-report-gws` as the **only entrypoint**. It invokes installed
-`web-update-report`, which bundles the monitoring core and includes research
-for local reporting. Install both skills. The wrapper persists each core
+Use `web-update-report-gws` as the **only entrypoint**. It is self-contained: it bundles the monitoring core and research
+for reporting, so no other skill needs to be installed. It persists each core
 operation and delivers completed canonical Markdown reports to Drive.
 
 ## Configure the Routine
@@ -61,7 +60,7 @@ file size and SHA-256 to validate every exact-ID readback. Current snapshots req
    the newest checkpoint, all external chunk chains, and the local
    delivery ledger before any new monitoring work.
 2. Project current Google Sheets or CSV input and run
-   `web-update-report` with the synchronous checkpoint handoff after
+   the bundled core with the synchronous checkpoint after
    every `pending`, `check`, `ingest`, `discard` and `finalize`
    transition. Include failure and recovery paths.
 3. Run `next-generation` and `json-pack`. New small file contents go
@@ -167,7 +166,7 @@ core `check --agent-fetch` fetches nothing and returns each due target as
 }
 ```
 
-`web-update-report` reads `url` with the host's Web fetch tool (which runs
+The core reads `url` with the host's Web fetch tool (which runs
 outside the container's sandboxed network under its own policy), saves the
 verbatim page text and its link list to scratch files, and records them with
 core `ingest`. When a changed page has newly added links, `ingest` records
