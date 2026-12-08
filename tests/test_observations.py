@@ -565,14 +565,17 @@ def test_finalize_retry_preserves_prepared_timestamp(
         "report": "Changed content at https://example.com/.\n\n> new\n",
         "evidence": ["new"],
     }
-    original_report = workspace._write_report
+    # Without archival the report is written before promotion, so fail at
+    # the cleanup record that follows it instead.
+    step = "_write_report" if archive else "_finalize_cleanup_record"
+    original_step = getattr(workspace, step)
 
-    def fail_report(*_args: object, **_kwargs: object) -> Path:
-        message = "report failed after snapshot promotion"
+    def fail_step(*_args: object, **_kwargs: object) -> Path:
+        message = "step failed after snapshot promotion"
         raise workspace.WorkspaceError(message)
 
-    monkeypatch.setattr(workspace, "_write_report", fail_report)
-    with pytest.raises(workspace.WorkspaceError, match="report failed"):
+    monkeypatch.setattr(workspace, step, fail_step)
+    with pytest.raises(workspace.WorkspaceError, match="step failed"):
         workspace.finalize(
             tmp_path, decision, targets=targets, archive_evidence=archive
         )
@@ -582,7 +585,7 @@ def test_finalize_retry_preserves_prepared_timestamp(
     # A distinct persisted timestamp makes accidental use of retry time observable.
     record["pending_baseline_updated_at"] = "2020-01-01T00:00:00Z"
     path.write_text(json.dumps(record))
-    monkeypatch.setattr(workspace, "_write_report", original_report)
+    monkeypatch.setattr(workspace, step, original_step)
     assert (
         workspace.finalize(
             tmp_path, decision, targets=targets, archive_evidence=archive

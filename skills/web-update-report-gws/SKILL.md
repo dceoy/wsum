@@ -212,7 +212,7 @@ staging files and listings outside the workspace.
 | `file-ref --file F`                                                                                           | Print `base64Content`, `sha256`, `size` for an upload.                                            |
 | `verify-download --file F (--expected ORIG \| --sha256 H [--size N])`                                         | Byte-exact read-back check.                                                                       |
 | `verify-doc --file EXPORT --expected REPORT`                                                                  | Readable-text check of a Google Doc copy (word, number, sign, currency-sign and operator tokens). |
-| `prior-report --file F --expected REPORT --kind markdown\|doc`                                                | Detect a Drive copy uploaded before `close-run` added the coverage section.                       |
+| `prior-report --file F --expected REPORT`                                                                     | Detect a Markdown copy uploaded before `close-run` added the coverage section.                    |
 | `project (--sheet-csv C --sheet-values V \| --sheet-json \| --csv \| --drive-csv --drive-size N) --targets T` | Validate and project targets.                                                                     |
 | `context --kind doc\|markdown --file F --output O [--drive-size N]`                                           | Normalize optional context.                                                                       |
 | `folder-binding --file F --parent-id P --workspaces-id W --reports-id R [--create]`                           | Create or check the folder binding.                                                               |
@@ -524,13 +524,13 @@ python "$GWS_SKILL_DIR/scripts/gws.py" ledger \
    `ledger` output. Download the file's ID and run
    `gws.py verify-download --file "$DOWNLOADED" --expected "$REPORT"`. If an
    existing file fails verification, run
-   `gws.py prior-report --file "$DOWNLOADED" --expected "$REPORT" --kind markdown`.
-   `prior_version: true` means the file is this run's report exactly as an
-   earlier version uploaded it before `close-run` added the coverage section
-   (that invocation stopped before recording delivery): trash that file ID
-   (check `canTrash`; a refused trash stops delivery), then create and verify
-   the file as if absent. Otherwise stop and surface it; do not overwrite a
-   file this run did not create.
+   `gws.py prior-report --file "$DOWNLOADED" --expected "$REPORT"`.
+   `prior_version: true` means the file is byte for byte this run's report as
+   it was before `close-run` added the coverage section (an earlier version
+   uploaded it and stopped before recording delivery), so replacing it loses
+   nothing: trash that file ID (check `canTrash`; a refused trash stops
+   delivery), then create and verify the file as if absent. Otherwise stop
+   and surface it; do not overwrite a file this run did not create.
 5. **Google Doc.** If absent, create it with `title` = `doc_name`, the same
    `parentId` and `base64Content`, `contentMimeType: text/markdown`, and
    conversion **enabled** (omit `disableConversionToGoogleType`), so Drive
@@ -542,11 +542,10 @@ python "$GWS_SKILL_DIR/scripts/gws.py" ledger \
    blank lines, renumbered ordered lists, decoded HTML entities, replaced
    inline tags) and fails on any other difference in the ordered words. The
    Doc is a convenience copy: if its creation, export or `verify-doc` fails,
-   report a **warning** naming the Doc and the reason and continue. The one
-   exception mirrors the Markdown step: when an existing Doc fails
-   `verify-doc` and `prior-report --kind doc` on its export returns
-   `prior_version: true`, trash it (if `canTrash`) and create it again.
-   Otherwise never overwrite, recreate or trash it automatically.
+   report a **warning** naming the Doc and the reason and continue. Never
+   overwrite, recreate or trash an existing Doc automatically: its export
+   cannot prove which upload produced it, so a stale Doc stays with that
+   warning.
 6. Once the Markdown file verifies and the Doc step has finished (verified or
    warned), run the same `ledger` command with `--record`, then persist a new
    snapshot generation. A Doc warning never blocks the ledger, so a Doc that
@@ -577,7 +576,7 @@ is not part of the canonical contract.
 - Workspace persistence fails after material finalize: do not treat the local report or state transition as durable; recover from the newest previously committed workspace snapshot.
 - A run still has pending reviews: keep its canonical report in the persisted `output/` tree and do not publish the Drive report yet.
 - Drive Markdown delivery or read-back verification fails: leave the ledger unchanged and retry delivery from the canonical persisted report on a later invocation.
-- Google Doc creation, export, or `verify-doc` fails: report a warning for that run's Doc and still record delivery once the Markdown file verified; do not overwrite or recreate the Doc, except a `prior-report` match as described in delivery.
+- Google Doc creation, export, or `verify-doc` fails: report a warning for that run's Doc and still record delivery once the Markdown file verified; do not overwrite, recreate or trash the Doc.
 - Drive delivery succeeds but ledger persistence fails: reuse and verify the same exact Drive files on retry, then persist the ledger again.
 - Multiple files with the same exact report name exist: stop delivery and surface the ambiguity.
 - Snapshot conflict: discard only the conflicted pending transaction through the core API, persist that cleanup, then let a later check refetch it.
@@ -642,9 +641,9 @@ Use the public `workspace.py` interface exclusively; never inspect or modify `in
      --workspace "$WORKSPACE" --targets "$TARGETS_CSV" finalize < "$DECISION_JSON"
    ```
 
-   The internal decision shape is `{"target_id":"…","revision":"…","material":true,"report":"## …\n…","evidence":["…"]}`; omit `report` and `evidence` for false. `evidence` lists 1–20 excerpts copied verbatim from the retained diff's added lines or linked-document text (removed text as `Removed: <excerpt>`, quoted the same way); the report must contain the monitored URL and quote every excerpt, or `finalize` rejects the decision and the review stays pending. Keep temporary decision files outside the workspace and remove them afterward. The core promotes snapshots and aggregates sections into the original run's single canonical report. Respect recovery rules if an operation fails after promotion. Never edit canonical reports directly or re-finalize old revisions to add later research.
+   The internal decision shape is `{"target_id":"…","revision":"…","material":true,"report":"## …\n…","evidence":["…"]}`; omit `report` and `evidence` for false. `evidence` lists 1–20 excerpts copied verbatim from text this change added to the page (the diff's added lines, or the fetched page when the diff is truncated) or from verbatim linked-document text (removed text as `Removed: <excerpt>`, quoted the same way); `finalize` compares whole versions, so a passage present in both versions is never evidence; the report must contain the monitored URL and quote every excerpt, or `finalize` rejects the decision and the review stays pending. Keep temporary decision files outside the workspace and remove them afterward. The core promotes snapshots and aggregates sections into the original run's single canonical report. Respect recovery rules if an operation fails after promotion. Never edit canonical reports directly or re-finalize old revisions to add later research.
 
-   For `manual_review_required`, leave the review pending and report incomplete evidence, unless a review of the complete change from the fetched sources finds it non-material: then repeat the decision with `"accept_truncated": true` and report that it was dismissed without a complete diff. For `snapshot_conflict`, discard only the stale transaction through `discard --target-id`, allowing a later check to refetch; do not replace revisions or overwrite baselines. Apply the persistence handoff after every command, including conflict cleanup.
+   For `manual_review_required`, leave the review pending and report incomplete evidence, unless a review of the complete change from the fetched sources finds it non-material: then repeat the decision with every field the response lists in `required` set to `true` (`accept_truncated` for a bounded diff or links, `accept_unverified_links` after reading each document in `unverified_links`), and report that it was dismissed without a complete diff or with unverified linked documents. If a listed linked document cannot be read, `discard` the review instead so a later check fetches it again. For `snapshot_conflict`, discard only the stale transaction through `discard --target-id`, allowing a later check to refetch; do not replace revisions or overwrite baselines. Apply the persistence handoff after every command, including conflict cleanup.
 
 ## Research and drafting
 

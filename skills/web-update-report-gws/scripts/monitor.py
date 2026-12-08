@@ -50,6 +50,9 @@ _HUNK_HEADER_RE = re.compile(r"@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@")
 LINE_SET_DIFF_NOTICE = (
     "complexity limit exceeded: changed lines listed without positions"
 )
+REORDER_DIFF_NOTICE = (
+    "complexity limit exceeded: reordered lines listed in place of each other"
+)
 _DEFAULT_TIMEOUT = 30.0
 _DEFAULT_MAX_REDIRECTS = 10
 _HTTP_FORBIDDEN = 403
@@ -67,6 +70,10 @@ _MAX_NAVIGATION_LABEL_CHARS = 1_000
 # ``text`` markers are an earlier scheme whose digests are not comparable.
 _NAVIGATION_LABEL_RE = re.compile(
     r"^(\[(?:a|area):href:sha256:[a-f0-9]{64}):label:sha256:[a-f0-9]{64}\]$",
+    re.MULTILINE,
+)
+_TEXT_LABEL_RE = re.compile(
+    r"^\[(?:a|area):href:sha256:[a-f0-9]{64}:text:sha256:[a-f0-9]{64}\]$",
     re.MULTILINE,
 )
 _ANY_NAVIGATION_LABEL_RE = re.compile(
@@ -664,9 +671,14 @@ def _navigation_identity(destination: str, label: str | None) -> tuple[str, str 
 
 
 def _include_navigation_links(
-    text: str, links: LinkCollection, path: Path | None
+    text: str, links: LinkCollection, path: Path | None, *, scheme: str = "label"
 ) -> str:
-    """Add externally extracted navigation URLs to normalized text and links."""
+    """Add externally extracted navigation URLs to normalized text and links.
+
+    ``scheme="text"`` renders the earlier ``text`` markers instead (the bare
+    link-text digest, without occurrence numbers), so a baseline saved in that
+    scheme can be compared without discarding its destination-to-text binding.
+    """
     navigation_links = _read_navigation_entries(path)
     if not navigation_links:
         return text
@@ -677,13 +689,18 @@ def _include_navigation_links(
     markers: list[str] = []
     for destination, label in navigation_links:
         _collect_link(links, destination)
-        identity = _navigation_identity(destination, label)
+        identity = _navigation_identity(
+            destination,
+            label.split("\n", 1)[0]
+            if label is not None and scheme == "text"
+            else label,
+        )
         if identity not in existing:
             digest, label_digest = identity
             markers.append(
                 f"[a:href:sha256:{digest}]"
                 if label_digest is None
-                else f"[a:href:sha256:{digest}:label:sha256:{label_digest}]"
+                else f"[a:href:sha256:{digest}:{scheme}:sha256:{label_digest}]"
             )
             existing.add(identity)
     if not markers:
@@ -2458,16 +2475,37 @@ def line_set_diff(
     max_diff_lines: int = _DEFAULT_MAX_DIFF_LINES,
     max_diff_bytes: int = _DEFAULT_MAX_DIFF_BYTES,
 ) -> str:
-    """Render the line-set difference as a bounded, position-free diff."""
+    """Render the line-set difference as a bounded, position-free diff.
+
+    Removed and added lines alternate, so a bound reached early still keeps
+    both sides of a large replacement. A pure reordering (the same lines in
+    another order) has no line-set difference; its moved lines are listed by
+    position instead, so the change stays visible.
+    """
     added, removed = line_set_changes(current_lines, previous_lines)
+    notice = LINE_SET_DIFF_NOTICE
+    body: list[str] = []
+    if added or removed:
+        for index in range(max(len(added), len(removed))):
+            if index < len(removed):
+                body.append(f"-{removed[index]}")
+            if index < len(added):
+                body.append(f"+{added[index]}")
+    else:
+        notice = REORDER_DIFF_NOTICE
+        changed = {
+            index
+            for index, pair in enumerate(
+                zip(previous_lines, current_lines, strict=True)
+            )
+            if pair[0] != pair[1]
+        }
+        for index in sorted(changed):
+            if index > 0 and index - 1 not in changed:
+                body.append(f" {current_lines[index - 1]}")
+            body.extend((f"-{previous_lines[index]}", f"+{current_lines[index]}"))
     rendered, _ = _bounded_lines(
-        [
-            "--- previous",
-            "+++ current",
-            f"@@ {LINE_SET_DIFF_NOTICE} @@",
-            *(f"-{line}" for line in removed),
-            *(f"+{line}" for line in added),
-        ],
+        ["--- previous", "+++ current", f"@@ {notice} @@", *body],
         max_diff_lines=max_diff_lines,
         max_diff_bytes=max_diff_bytes,
     )
@@ -2560,8 +2598,13 @@ def compare_text(
     max_diff_lines: int,
     max_diff_bytes: int = _DEFAULT_MAX_DIFF_BYTES,
     compare_navigation_markers: bool = False,
+    text_scheme_current: str | None = None,
 ) -> dict[str, object]:
-    """Return baseline/unchanged/changed metadata and a bounded unified diff."""
+    """Return baseline/unchanged/changed metadata and a bounded unified diff.
+
+    ``text_scheme_current`` is ``current`` rendered with the earlier ``text``
+    link markers; it is required to upgrade a baseline saved in that scheme.
+    """
     if max_diff_lines <= 0 or max_diff_bytes <= 0:
         raise MonitorError("numeric limits must be positive")
     current_hash = _sha256(current)
@@ -2577,15 +2620,21 @@ def compare_text(
     previous_hash = _sha256(previous)
     comparison_current = current
     comparison_previous = previous
-    # A baseline saved without current-scheme link labels (none, or the earlier
-    # ``text`` scheme) is compared by destination only; an otherwise identical
-    # page then upgrades that baseline in place.
+    # A baseline saved without current-scheme link labels is compared in its
+    # own scheme: by destination only when it has no labels, or with the
+    # current page rendered in the earlier ``text`` scheme, so no binding the
+    # baseline recorded is discarded. An otherwise identical page then
+    # upgrades that baseline in place.
+    text_scheme = _TEXT_LABEL_RE.search(previous) is not None
     label_upgrade = (
         compare_navigation_markers
         and _NAVIGATION_LABEL_RE.search(previous) is None
         and _NAVIGATION_LABEL_RE.search(current) is not None
+        and (text_scheme_current is not None or not text_scheme)
     )
-    if label_upgrade:
+    if label_upgrade and text_scheme_current is not None and text_scheme:
+        comparison_current = text_scheme_current
+    elif label_upgrade:
         comparison_current = _strip_navigation_labels(current)
         comparison_previous = _strip_navigation_labels(previous)
     if compare_navigation_markers:
@@ -2730,9 +2779,9 @@ def run(args: argparse.Namespace) -> dict[str, object]:
     )
     if not current:
         raise MonitorError("normalization produced empty content")
-    current = _include_navigation_links(
-        current, links, getattr(args, "navigation_links", None)
-    )
+    page_text = current
+    navigation_path = getattr(args, "navigation_links", None)
+    current = _include_navigation_links(page_text, links, navigation_path)
     current_bytes = current.encode("utf-8")
     if len(current_bytes) > _DEFAULT_MAX_SNAPSHOT_BYTES:
         raise MonitorError("normalized snapshot exceeds the size limit")
@@ -2753,7 +2802,14 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         max_diff_bytes=max_diff_bytes,
         compare_navigation_markers=(
             _normalization_content_type(document) in _HTML_CONTENT_TYPES
-            or getattr(args, "navigation_links", None) is not None
+            or navigation_path is not None
+        ),
+        text_scheme_current=(
+            _include_navigation_links(
+                page_text, LinkCollection(), navigation_path, scheme="text"
+            )
+            if previous is not None and _TEXT_LABEL_RE.search(previous)
+            else None
         ),
     )
     if args.output:

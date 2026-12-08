@@ -275,7 +275,11 @@ def test_finalize_non_material_truncated_diff_stops(tmp_path: Path) -> None:
         {"target_id": "example", "revision": "a" * 32, "material": False},
     )
 
-    assert result == {"action": "manual_review_required", "target_id": "example"}
+    assert result == {
+        "action": "manual_review_required",
+        "target_id": "example",
+        "required": ["accept_truncated"],
+    }
     assert metadata.exists()
     assert candidate.exists()
     assert snapshot.read_text() == "old\n"
@@ -485,7 +489,8 @@ def test_finalize_report_failure_can_be_retried(
     with pytest.raises(WorkspaceError, match="cannot write report"):
         finalize(tmp_path, decision)
 
-    assert snapshot.read_text() == "new\n"
+    # The report is written before the baseline advances.
+    assert snapshot.read_text() == "old\n"
     assert metadata.exists()
     assert candidate.exists()
     assert not (tmp_path / "output" / "report").exists()

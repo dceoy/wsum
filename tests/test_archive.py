@@ -299,6 +299,7 @@ def test_archive_skips_manual_review_for_truncated_non_material(
     assert review.finalize(material=False) == {
         "action": "manual_review_required",
         "target_id": review.target_id,
+        "required": ["accept_truncated"],
     }
     assert not (tmp_path / "internal" / "evidence").exists()
 

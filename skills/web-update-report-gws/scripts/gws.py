@@ -30,6 +30,7 @@ import stat
 import sys
 import tempfile
 import typing
+import unicodedata
 import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -169,15 +170,24 @@ _DOC_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
 _DOC_LIST_MARKER_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+", re.MULTILINE)
 _DOC_QUOTE_RE = re.compile(r"^[ \t]*(?:>[ \t]?)+", re.MULTILINE)
 # Words keep a directly attached sign (``-5``, ``+5``, ``\u22125``, ``\u00b15``), a
-# sign before a currency amount (``-$5``, ``-\u20ac\u00a05``) is its own token,
-# and currency, percent and comparison symbols are tokens, so a reversed sign,
-# changed currency or operator changes the comparison instead of disappearing
-# with the punctuation.
-_DOC_CURRENCY = "$\u00a2-\u00a5\u20a0-\u20bf"
+# sign before a currency amount (``-$5``, ``-\u20ac\u00a05``, ``-\uffe55``) is
+# its own token, and every currency symbol (Unicode category ``Sc``, including
+# fullwidth forms) as well as percent and comparison symbols are tokens, so a
+# reversed sign, changed currency or operator changes the comparison instead
+# of disappearing with the punctuation.
+_DOC_CURRENCY = re.escape(
+    "".join(
+        character
+        for character in map(chr, range(0x20000))
+        if unicodedata.category(character) == "Sc"
+    )
+)
+_DOC_SIGNS = "+\\-\u2212\u00b1\uff0b\uff0d\ufe62\ufe63"
+_DOC_SYMBOLS = "%\uff05\ufe6a\u2030\u2031<>=\u2264\u2265\u2260\uff1c\uff1d\uff1e"
 _DOC_TOKEN_RE = re.compile(
-    r"(?:[+\-\u2212\u00b1](?=\d))?[^\W_]+"
-    rf"|[+\-\u2212\u00b1](?=[{_DOC_CURRENCY}]\s*\d)"
-    rf"|[{_DOC_CURRENCY}%<>=\u2264\u2265\u2260]"
+    rf"(?:[{_DOC_SIGNS}](?=\d))?[^\W_]+"
+    rf"|[{_DOC_SIGNS}](?=[{_DOC_CURRENCY}]\s*\d)"
+    rf"|[{_DOC_CURRENCY}{_DOC_SYMBOLS}]"
 )
 COVERAGE_START = "<!-- wsum:coverage:start -->"
 
@@ -251,32 +261,20 @@ def verify_doc(exported: Path, expected: Path) -> dict[str, str | int | bool]:
     }
 
 
-def prior_report(
-    downloaded: Path, expected: Path, *, kind: str
-) -> dict[str, str | bool]:
-    """Tell whether a Drive copy is this report before its coverage section.
+def prior_report(downloaded: Path, expected: Path) -> dict[str, bool]:
+    """Tell whether a Drive Markdown copy is this report before its coverage.
 
     Earlier versions could upload a report before ``close-run`` appended the
-    managed coverage section. Such a copy is the canonical report up to that
-    section (``kind="markdown"`` compares bytes, ``"doc"`` the Doc export's
-    words), so delivery may replace it instead of stopping forever.
+    managed coverage section. Such a copy is byte for byte the canonical
+    report up to that section, exactly as it was rendered then (ending in one
+    newline), so delivery may replace it instead of stopping forever. Any
+    other difference, however small, is not a match.
     """
     report = _read_regular(expected, MAX_SNAPSHOT, "canonical report")
     copy = _read_regular(downloaded, MAX_SNAPSHOT, "Drive copy")
     start = report.find(COVERAGE_START.encode())
-    prior = report[:start].rstrip() if start >= 0 else None
-    if not prior:
-        matches = False
-    elif kind == "markdown":
-        matches = COVERAGE_START.encode() not in copy and copy.rstrip() == prior
-    else:
-        try:
-            matches = _doc_tokens(copy, "exported Doc") == _doc_tokens(
-                prior, "canonical report"
-            )
-        except GwsError:
-            matches = False
-    return {"prior_version": matches, "kind": kind}
+    prior = report[:start].rstrip() if start >= 0 else b""
+    return {"prior_version": bool(prior) and copy == prior + b"\n"}
 
 
 def _timestamp(value: str) -> datetime:
@@ -969,7 +967,6 @@ def _parser() -> argparse.ArgumentParser:
     p = commands.add_parser("prior-report")
     p.add_argument("--file", type=Path, required=True)
     p.add_argument("--expected", type=Path, required=True)
-    p.add_argument("--kind", choices=("markdown", "doc"), required=True)
     p = commands.add_parser("verify-doc")
     p.add_argument("--file", type=Path, required=True)
     p.add_argument("--expected", type=Path, required=True)
@@ -1078,7 +1075,7 @@ _HANDLERS: dict[str, typing.Callable[[argparse.Namespace], object]] = {
         args.file, sha256=args.sha256, size=args.size, expected=args.expected
     ),
     "verify-doc": lambda args: verify_doc(args.file, args.expected),
-    "prior-report": lambda args: prior_report(args.file, args.expected, kind=args.kind),
+    "prior-report": lambda args: prior_report(args.file, args.expected),
     "project": _project_command,
     "context": lambda args: context(
         args.file, args.output, args.kind, drive_size=args.drive_size

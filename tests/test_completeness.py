@@ -603,7 +603,7 @@ def _review(root: Path) -> tuple[str, str]:
         (
             f"## A\n\n{_A}\n\n> Limit is 15.\n",
             ["Limit is 15."],
-            "not in the review's added text",
+            "is not added text",
         ),
         (f"## A\n\n{_A} limit increased.\n", ["Limit is 5."], "must quote"),
     ],
@@ -693,7 +693,7 @@ def test_linked_document_text_counts_as_evidence() -> None:
         candidate=b"context\n",
         baseline=b"context\n",
     )
-    with pytest.raises(WorkspaceError, match="not in the review's added text"):
+    with pytest.raises(WorkspaceError, match="is not added text"):
         workspace._check_report_evidence(
             pending,
             f"{_A} context",
@@ -896,17 +896,21 @@ def test_removed_text_must_be_quoted_with_prefix() -> None:
         candidate=b"New limit\n",
         baseline=b"Old limit\n",
     )
-    with pytest.raises(WorkspaceError, match="not in the review's added text"):
+    with pytest.raises(WorkspaceError, match="is not added text"):
         workspace._check_report_evidence(
-            pending, f"{_A} Old limit", ["Old limit"], candidate=b"", baseline=None
+            pending,
+            f"{_A} Old limit",
+            ["Old limit"],
+            candidate=b"New limit\n",
+            baseline=b"Old limit\n",
         )
-    with pytest.raises(WorkspaceError, match="not in the review's removed text"):
+    with pytest.raises(WorkspaceError, match="is not removed text"):
         workspace._check_report_evidence(
             pending,
             f"{_A} Removed: New limit",
             ["Removed: New limit"],
-            candidate=b"",
-            baseline=None,
+            candidate=b"New limit\n",
+            baseline=b"Old limit\n",
         )
 
 
@@ -926,7 +930,7 @@ def test_omitted_diff_falls_back_to_candidate_and_baseline() -> None:
             report,
             ["Removed: Limit is 10."],
             candidate=b"Limit is 5.\n",
-            baseline=None,
+            baseline=b"",
         )
 
 
@@ -1011,7 +1015,7 @@ def test_unchanged_passage_cannot_certify_a_change_on_a_huge_diff() -> None:
     assert "Limit is 5" not in diff
     pending = {"url": _A, "diff": diff}
     for excerpt in ("Limit is 5", "Removed: Limit is 5"):
-        with pytest.raises(WorkspaceError, match="is not in the review's"):
+        with pytest.raises(WorkspaceError, match=r"is not (added|removed) text"):
             workspace._check_report_evidence(
                 pending,
                 f"{_A} {excerpt}",
@@ -1025,7 +1029,7 @@ def test_stored_omission_notice_uses_the_line_set_difference() -> None:
     old = _long_page("Updated 1 May")
     new = _long_page("Updated 2 May")
     pending = {"url": _A, "diff": "@@ diff omitted: complexity limit exceeded @@"}
-    with pytest.raises(WorkspaceError, match="not in the review's added text"):
+    with pytest.raises(WorkspaceError, match="is not added text"):
         workspace._check_report_evidence(
             pending,
             f"{_A} Limit is 5",
@@ -1267,9 +1271,9 @@ def test_linked_text_without_fidelity_is_not_evidence() -> None:
         "link_review": {"documents": [document], "omitted": 0, "incomplete": False},
     }
     workspace._validate_link_review(pending["link_review"])
-    with pytest.raises(WorkspaceError, match="not in the review's added text"):
+    with pytest.raises(WorkspaceError, match="is not added text"):
         workspace._check_report_evidence(
-            pending, f"{_A} Paraphrase", ["Paraphrase"], candidate=b"", baseline=None
+            pending, f"{_A} Paraphrase", ["Paraphrase"], candidate=b"", baseline=b""
         )
     for fidelity in ("partial", 1):
         with pytest.raises(WorkspaceError, match="pending link review is invalid"):
@@ -1286,10 +1290,353 @@ def test_label_upgrade_compares_each_destination_once() -> None:
     def marker(kind: str, label: str) -> str:
         return f"[a:href:sha256:{destination}:{kind}:sha256:{label * 64}]"
 
-    previous = "Body\n" + marker("text", "b") + "\n" + marker("text", "c")
+    previous = f"Body\n[a:href:sha256:{destination}]"
     current = "Body\n" + marker("label", "d") + "\n" + marker("label", "e")
     result = monitor.compare_text(
         current, previous, max_diff_lines=50, compare_navigation_markers=True
     )
     assert result["status"] == "unchanged"
     assert result["baseline_upgrade"] is True
+
+
+# --- Review 6242657467 follow-ups ---
+
+
+def _linked_review(tmp_path: Path, documents: list[dict[str, str]]) -> tuple[str, str]:
+    """Return a review whose page added a link to ``_B``."""
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    (tmp_path / "manifest.json").write_text("[]", encoding="utf-8")
+    run_id = _check(tmp_path, targets)
+    _ingest(tmp_path, targets, target_id, run_id, "Body\n", links=[], link_depth=1)
+    close_run(tmp_path, run_id=run_id)
+    (tmp_path / "manifest.json").write_text(json.dumps(documents), encoding="utf-8")
+    run_id = _check(tmp_path, targets)
+    review = _ingest(
+        tmp_path, targets, target_id, run_id, "Body\n", links=[_B], link_depth=1
+    )
+    assert review["action"] == "review"
+    return target_id, str(review["revision"])
+
+
+def test_failed_child_needs_its_own_acknowledgement(tmp_path: Path) -> None:
+    target_id, revision = _linked_review(tmp_path, [{"url": _B, "error": "HTTP 404"}])
+    decision: dict[str, object] = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": False,
+    }
+    assert finalize(tmp_path, {**decision, "accept_truncated": True}) == {
+        "action": "manual_review_required",
+        "target_id": target_id,
+        "required": ["accept_unverified_links"],
+        "unverified_links": [_B],
+    }
+    assert finalize(tmp_path, {**decision, "accept_unverified_links": True})[
+        "required"
+    ] == ["accept_truncated"]
+    assert workspace.pending_reviews(tmp_path)["reviews"]
+    for invalid in (False, "yes"):
+        with pytest.raises(WorkspaceError, match="accept_unverified_links"):
+            finalize(tmp_path, {**decision, "accept_unverified_links": invalid})
+    with pytest.raises(WorkspaceError, match="accept_unverified_links"):
+        finalize(
+            tmp_path,
+            {
+                **decision,
+                "material": True,
+                "report": f"{_A} Body",
+                "evidence": ["Body"],
+                "accept_unverified_links": True,
+            },
+        )
+    result = finalize(
+        tmp_path,
+        {**decision, "accept_truncated": True, "accept_unverified_links": True},
+    )
+    assert result["action"] == "finalized"
+
+
+def test_legacy_child_of_unknown_fidelity_needs_acknowledgement(
+    tmp_path: Path,
+) -> None:
+    target_id, revision = _linked_review(
+        tmp_path,
+        [
+            {
+                "url": _B,
+                "input": str(tmp_path / "page.txt"),
+                "content_type": "text/plain",
+                "fidelity": "verbatim",
+            }
+        ],
+    )
+    # An earlier version stored the child without a fidelity declaration.
+    path, _ = workspace._pending_paths(_state(tmp_path), target_id)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["diff_truncated"] = False
+    record["link_review"] = {
+        "documents": [
+            {"url": _B, "source_url": _B, "text": "Paraphrase", "truncated": False}
+        ],
+        "omitted": 0,
+        "incomplete": False,
+    }
+    path.write_text(json.dumps(record), encoding="utf-8")
+    decision = {"target_id": target_id, "revision": revision, "material": False}
+    assert finalize(tmp_path, decision) == {
+        "action": "manual_review_required",
+        "target_id": target_id,
+        "required": ["accept_unverified_links"],
+        "unverified_links": [_B],
+    }
+    result = finalize(tmp_path, {**decision, "accept_unverified_links": True})
+    assert result["action"] == "finalized"
+
+
+def test_legacy_manifest_rejects_retrying_a_recorded_outcome(tmp_path: Path) -> None:
+    targets = _targets(tmp_path)
+    ids = _ids(targets)
+    _baselines(tmp_path, targets)
+    run_id = _check(tmp_path, targets)
+    _ingest(tmp_path, targets, ids[_A], run_id, "Limit is 10.\n")
+    # An earlier version wrote this manifest; a later run under that version
+    # may have advanced A's baseline without marking this entry.
+    path = _state(tmp_path) / "runs" / f"{run_id}.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert manifest["schema"] == "wsum.run/2"
+    manifest["schema"] = "wsum.run/1"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="earlier version"):
+        _ingest(tmp_path, targets, ids[_A], run_id, "Limit is 10.\n")
+    # An entry still open can be resolved once.
+    recorded = record_failure(tmp_path, run_id=run_id, target_id=ids[_B], reason="x")
+    assert recorded["outcome"] == {"action": "error", "reason": "x"}
+    with pytest.raises(WorkspaceError, match="earlier version"):
+        record_failure(tmp_path, run_id=run_id, target_id=ids[_B], reason="y")
+    # A new check hands the target to a run that can be retried.
+    newer = _check(tmp_path, targets)
+    assert _ingest(tmp_path, targets, ids[_A], newer, "Limit is 10.\n")["action"] == (
+        "unchanged"
+    )
+
+
+def _text_scheme(links: list[dict[str, str]]) -> str:
+    def digest(value: str) -> str:
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    return "\n".join(
+        f"[a:href:sha256:{digest(link['url'])}:text:sha256:{digest(link['text'])}]"
+        for link in links
+    )
+
+
+def test_text_scheme_baseline_keeps_its_destination_bindings(tmp_path: Path) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    one, two = "https://a.example/one", "https://a.example/two"
+    before = [{"url": one, "text": "Windows"}, {"url": two, "text": "Linux"}]
+    after = [{"url": two, "text": "Windows"}, {"url": one, "text": "Linux"}]
+    run_id = _check(tmp_path, targets)
+    _ingest(tmp_path, targets, target_id, run_id, "Body\n", links=before)
+    close_run(tmp_path, run_id=run_id)
+    snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
+    snapshot.write_text(f"Body\n{_text_scheme(before)}\n", encoding="utf-8")
+    run_id = _check(tmp_path, targets)
+    swapped = _ingest(tmp_path, targets, target_id, run_id, "Body\n", links=after)
+    assert swapped["action"] == "review"
+    assert ":text:" in snapshot.read_text()
+
+
+def test_text_scheme_needs_its_own_rendering_to_upgrade() -> None:
+    links = [{"url": "https://a.example/one", "text": "Download"}]
+    previous = f"Body\n{_text_scheme(links)}"
+    current = previous.replace(":text:", ":label:")
+    result = monitor.compare_text(
+        current, previous, max_diff_lines=50, compare_navigation_markers=True
+    )
+    assert result["status"] == "changed"
+    upgraded = monitor.compare_text(
+        current,
+        previous,
+        max_diff_lines=50,
+        compare_navigation_markers=True,
+        text_scheme_current=previous,
+    )
+    assert upgraded["status"] == "unchanged"
+    assert upgraded["baseline_upgrade"] is True
+
+
+def test_quoted_unrecorded_heading_does_not_flip_recorded_coverage(
+    tmp_path: Path,
+) -> None:
+    _state(tmp_path).mkdir(parents=True)
+    report_dir = tmp_path / "output" / "report"
+    report_dir.mkdir(parents=True)
+    report = report_dir / "20261001T000000Z-deadbeef.md"
+    report.write_text(
+        "# Report\n\n> ## Run coverage not recorded\n\n"
+        + workspace._coverage_section([], 1)
+        + "\n"
+    )
+    result = close_run(tmp_path, run_id="20261001T000000Z-deadbeef")
+    assert result["coverage"] == "recorded"
+    report.write_text(f"# Report\n\n{workspace._COVERAGE_START}\n")
+    with pytest.raises(WorkspaceError, match="invalid coverage section"):
+        close_run(tmp_path, run_id="20261001T000000Z-deadbeef")
+
+
+def _evidence(
+    excerpts: list[str], candidate: str, baseline: str, diff: str = "@@ x @@"
+) -> None:
+    workspace._check_report_evidence(
+        {"url": _A, "diff": diff},
+        f"{_A}\n\n" + "\n\n".join(f"> {excerpt}" for excerpt in excerpts),
+        excerpts,
+        candidate=candidate.encode(),
+        baseline=baseline.encode(),
+    )
+
+
+def test_passage_kept_inside_a_changed_line_is_not_evidence() -> None:
+    old, new = "Limit is 5; reviewed May\n", "Limit is 5; reviewed June\n"
+    _evidence(["reviewed June", "Removed: reviewed May"], new, old)
+    for excerpt in ("Limit is 5", "Removed: Limit is 5"):
+        with pytest.raises(WorkspaceError, match=r"is not (added|removed) text"):
+            _evidence([excerpt], new, old)
+
+
+def test_numbers_do_not_match_inside_longer_numbers() -> None:
+    _evidence(["Removed: Fee: $5", "Fee: $50"], "Fee: $50\n", "Fee: $5\n")
+    _evidence(["Removed: 500"], "Total 1,500\n", "Total 500\n")
+    _evidence(["Removed: $5"], "Fee $5.25\n", "Fee $5\n")
+    with pytest.raises(WorkspaceError, match="is not added text"):
+        _evidence(["$5"], "Fee: $50\n", "Fee: $5\n")
+
+
+def _priced_page(first: str, second: str) -> str:
+    rows = [f"row {index}" for index in range(5000)]
+    rows[10:12] = ["Widget", first]
+    rows[4990:4992] = ["Gadget", second]
+    return "\n".join(rows) + "\n"
+
+
+def test_swapped_prices_on_a_large_page_stay_visible_and_quotable() -> None:
+    old, new = _priced_page("$5", "$7"), _priced_page("$7", "$5")
+    result = monitor.compare_text(new, old, max_diff_lines=50)
+    diff = str(result["diff"])
+    assert result["diff_truncated"] is True
+    assert monitor.REORDER_DIFF_NOTICE in diff
+    assert " Widget\n-$5\n+$7" in diff
+    assert " Gadget\n-$7\n+$5" in diff
+    _evidence(["Widget $7", "Removed: Widget $5", "Gadget $5"], new, old, diff)
+
+
+def test_adjacent_reordered_lines_are_listed_without_context() -> None:
+    diff = monitor.line_set_diff(["b", "a", "c"], ["a", "b", "c"])
+    assert diff.endswith("@@\n-a\n+b\n-b\n+a")
+
+
+def test_line_set_sides_of_unequal_length_alternate() -> None:
+    assert monitor.line_set_diff(["b", "c"], ["a"]).endswith("@@\n-a\n+b\n+c")
+    assert monitor.line_set_diff(["c"], ["a", "b"]).endswith("@@\n-a\n+c\n-b")
+
+
+def test_bounded_line_set_keeps_both_sides_of_a_replacement() -> None:
+    old = "".join(f"old price {index}\n" for index in range(3000))
+    new = "".join(f"new price {index}\n" for index in range(3000))
+    diff = monitor.line_set_diff(new.splitlines(), old.splitlines(), max_diff_lines=10)
+    assert "-old price 0\n+new price 0" in diff
+    # A line beyond the bound is still verified against the whole versions.
+    _evidence(["new price 2999", "Removed: old price 2999"], new, old, diff)
+
+
+def test_interrupted_finalization_of_an_omitted_diff_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, target_id, revision = _restore_omitted_review(tmp_path)
+    decision = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": True,
+        "report": f"## Alpha\n\n{_A}\n\n> Updated 2 May\n",
+        "evidence": ["Updated 2 May"],
+    }
+    original = workspace._finalize_cleanup_record
+
+    def fail(*_args: object) -> NoReturn:
+        message = "interrupted after promotion"
+        raise WorkspaceError(message)
+
+    monkeypatch.setattr(workspace, "_finalize_cleanup_record", fail)
+    with pytest.raises(WorkspaceError, match="interrupted"):
+        finalize(tmp_path, decision)
+    snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
+    assert "Updated 2 May" in snapshot.read_text()
+    monkeypatch.setattr(workspace, "_finalize_cleanup_record", original)
+    # A different report after promotion cannot reuse the written section.
+    with pytest.raises(WorkspaceError, match="can no longer be verified"):
+        finalize(tmp_path, {**decision, "report": f"{_A}\n\n> Updated 2 May\n"})
+    assert finalize(tmp_path, decision)["action"] == "finalized"
+
+
+def test_promoted_omitted_review_without_a_report_fails_closed(
+    tmp_path: Path,
+) -> None:
+    _, target_id, revision = _restore_omitted_review(tmp_path)
+    state = _state(tmp_path)
+    candidate = workspace._candidate_path(state, target_id)
+    (state / "snapshots" / f"{target_id}.txt").write_bytes(candidate.read_bytes())
+    decision = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": True,
+        "report": f"{_A}\n\n> Updated 2 May\n",
+        "evidence": ["Updated 2 May"],
+    }
+    with pytest.raises(WorkspaceError, match="can no longer be verified"):
+        finalize(tmp_path, decision)
+    assert workspace.pending_reviews(tmp_path)["reviews"]
+
+
+def test_promoted_review_without_a_section_falls_back_to_its_diff(
+    tmp_path: Path,
+) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    _baselines(tmp_path, targets)
+    run_id = _check(tmp_path, targets)
+    review = _ingest(tmp_path, targets, target_id, run_id, "Limit is 5.\n")
+    # An earlier version promoted, then stopped before writing the report;
+    # another target's section already exists.
+    state = _state(tmp_path)
+    (state / "snapshots" / f"{target_id}.txt").write_text("Limit is 5.\n")
+    workspace._write_report(tmp_path, run_id, "other", "Other section")
+    decision = {
+        "target_id": target_id,
+        "revision": str(review["revision"]),
+        "material": True,
+        "report": f"{_A}\n\n> Limit is 5.\n\n> Removed: Limit is 10.\n",
+        "evidence": ["Limit is 5.", "Removed: Limit is 10."],
+    }
+    with pytest.raises(WorkspaceError, match="is not added text"):
+        finalize(tmp_path, {**decision, "evidence": ["Limit is 6."]})
+    assert finalize(tmp_path, decision)["action"] == "finalized"
+    report = tmp_path / "output" / "report" / f"{run_id}.md"
+    assert "Removed: Limit is 10." in report.read_text()
+
+
+def test_baseline_moved_during_finalization_is_a_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_id, revision = _review(tmp_path)
+
+    def conflict(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"action": "snapshot_conflict"}
+
+    monkeypatch.setattr(workspace, "_promote_snapshot", conflict)
+    decision = {"target_id": target_id, "revision": revision, "material": False}
+    assert finalize(tmp_path, decision) == {
+        "action": "snapshot_conflict",
+        "target_id": target_id,
+    }

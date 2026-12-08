@@ -476,6 +476,26 @@ def test_verify_doc_keeps_signs_and_operators(tmp_path: Path) -> None:
             gws.verify_doc(exported, canonical)
 
 
+def test_verify_doc_keeps_every_currency_denomination(tmp_path: Path) -> None:
+    canonical = tmp_path / "report.md"
+    exported = tmp_path / "export.md"
+    # Fullwidth and other currency signs outside the common ranges, with the
+    # sign before them, are tokens too.
+    for left, right in (
+        ("-\uffe55 million", "-\uff045 million"),
+        ("-\uffe55", "+\uffe55"),
+        ("\u058f10", "\u060b10"),
+        ("\uff0d5\uff05", "\uff0b5\uff05"),
+        ("5\u2030", "5%"),
+    ):
+        canonical.write_text(f"Fee {left}\n", encoding="utf-8")
+        exported.write_text(f"Fee {left}\n", encoding="utf-8")
+        assert gws.verify_doc(exported, canonical)["verified"] is True
+        exported.write_text(f"Fee {right}\n", encoding="utf-8")
+        with pytest.raises(gws.GwsError, match="differs from canonical report"):
+            gws.verify_doc(exported, canonical)
+
+
 def test_verify_doc_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1505,19 +1525,17 @@ def test_prior_report_recognizes_a_copy_uploaded_before_coverage(
     workspace.close_run(root, run_id="20261001T000000Z-deadbeef")
     with pytest.raises(gws.GwsError, match="size mismatch"):
         gws.verify_download(uploaded, expected=report)
-    for kind in ("markdown", "doc"):
-        assert gws.prior_report(uploaded, report, kind=kind)["prior_version"] is True
+    assert gws.prior_report(uploaded, report)["prior_version"] is True
     edited = tmp_path / "edited.md"
     edited.write_text("# Web Update Report\n\nAlpha changed: +$5.\n")
-    for kind in ("markdown", "doc"):
-        assert gws.prior_report(edited, report, kind=kind)["prior_version"] is False
-    empty = tmp_path / "empty.md"
-    empty.write_text("<!-- -->\n")
-    assert gws.prior_report(empty, report, kind="doc")["prior_version"] is False
-    assert gws.prior_report(report, uploaded, kind="markdown") == {
-        "prior_version": False,
-        "kind": "markdown",
-    }
+    assert gws.prior_report(edited, report)["prior_version"] is False
+    # Trailing bytes are part of the identity: only the exact earlier
+    # rendering, ending in one newline, matches.
+    for suffix in (b"", b"\n", b" \n", b"\r\n"):
+        variant = tmp_path / "variant.md"
+        variant.write_bytes(uploaded.read_bytes().rstrip(b"\n") + suffix)
+        assert gws.prior_report(variant, report)["prior_version"] is (suffix == b"\n")
+    assert gws.prior_report(report, uploaded) == {"prior_version": False}
 
 
 def test_prior_report_cli(
@@ -1537,7 +1555,5 @@ def test_prior_report_cli(
         str(copy),
         "--expected",
         str(report),
-        "--kind",
-        "markdown",
     )
-    assert result == {"kind": "markdown", "prior_version": True}
+    assert result == {"prior_version": True}
