@@ -62,6 +62,8 @@ MAX_CONTEXT_MARKDOWN = 256 * 1024
 MAX_CONTEXT_TEXT = 128 * 1024
 KEEP_GENERATIONS = 3
 SNAPSHOT_MTIME_PREFIX = "internal/state/snapshots/"
+BASELINE_PREFIX = "internal/state/baselines/"
+OBSERVATION_PREFIX = "internal/state/observations/"
 MAX_MTIME_NS = 2**63
 
 
@@ -167,14 +169,17 @@ _DOC_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
 _DOC_LIST_MARKER_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+", re.MULTILINE)
 _DOC_QUOTE_RE = re.compile(r"^[ \t]*(?:>[ \t]?)+", re.MULTILINE)
 # Words keep a directly attached sign (``-5``, ``+5``, ``\u22125``, ``\u00b15``), a
-# sign before a currency amount (``-$5``) is its own token, and percent and
-# comparison symbols are tokens, so a reversed sign or operator changes the
-# comparison instead of disappearing with the punctuation.
+# sign before a currency amount (``-$5``, ``-\u20ac\u00a05``) is its own token,
+# and currency, percent and comparison symbols are tokens, so a reversed sign,
+# changed currency or operator changes the comparison instead of disappearing
+# with the punctuation.
+_DOC_CURRENCY = "$\u00a2-\u00a5\u20a0-\u20bf"
 _DOC_TOKEN_RE = re.compile(
     r"(?:[+\-\u2212\u00b1](?=\d))?[^\W_]+"
-    r"|[+\-\u2212\u00b1](?=[$\u00a2-\u00a5\u20a0-\u20bf]\d)"
-    r"|[%<>=\u2264\u2265\u2260]"
+    rf"|[+\-\u2212\u00b1](?=[{_DOC_CURRENCY}]\s*\d)"
+    rf"|[{_DOC_CURRENCY}%<>=\u2264\u2265\u2260]"
 )
+COVERAGE_START = "<!-- wsum:coverage:start -->"
 
 
 def _doc_tokens(content: bytes, label: str) -> list[str]:
@@ -244,6 +249,34 @@ def verify_doc(exported: Path, expected: Path) -> dict[str, str | int | bool]:
         "tokens": len(canonical),
         "text_sha256": _digest("\n".join(canonical).encode("utf-8")),
     }
+
+
+def prior_report(
+    downloaded: Path, expected: Path, *, kind: str
+) -> dict[str, str | bool]:
+    """Tell whether a Drive copy is this report before its coverage section.
+
+    Earlier versions could upload a report before ``close-run`` appended the
+    managed coverage section. Such a copy is the canonical report up to that
+    section (``kind="markdown"`` compares bytes, ``"doc"`` the Doc export's
+    words), so delivery may replace it instead of stopping forever.
+    """
+    report = _read_regular(expected, MAX_SNAPSHOT, "canonical report")
+    copy = _read_regular(downloaded, MAX_SNAPSHOT, "Drive copy")
+    start = report.find(COVERAGE_START.encode())
+    prior = report[:start].rstrip() if start >= 0 else None
+    if not prior:
+        matches = False
+    elif kind == "markdown":
+        matches = COVERAGE_START.encode() not in copy and copy.rstrip() == prior
+    else:
+        try:
+            matches = _doc_tokens(copy, "exported Doc") == _doc_tokens(
+                prior, "canonical report"
+            )
+        except GwsError:
+            matches = False
+    return {"prior_version": matches, "kind": kind}
 
 
 def _timestamp(value: str) -> datetime:
@@ -362,6 +395,41 @@ def _workspace_files(workspace: Path) -> list[tuple[str, Path]]:
     return files
 
 
+def _require_baseline_snapshots(texts: dict[str, str]) -> None:
+    """Refuse state whose accepted baselines lost their snapshot files.
+
+    A baseline record, or an observation digest of a promoted (or promoting)
+    baseline, proves the target had a snapshot. Without it the core would
+    have to start a new first baseline, so such state is never packed or
+    restored as a verified generation.
+    """
+    targets: set[str] = set()
+    for path, text in texts.items():
+        if path.startswith(BASELINE_PREFIX) and path.endswith(".json"):
+            targets.add(path[len(BASELINE_PREFIX) : -len(".json")])
+        elif path.startswith(OBSERVATION_PREFIX) and path.endswith(".json"):
+            try:
+                record: typing.Any = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(record, dict) and any(
+                typing.cast("dict[str, typing.Any]", record).get(field) is not None
+                for field in ("baseline_sha256", "pending_baseline_sha256")
+            ):
+                targets.add(path[len(OBSERVATION_PREFIX) : -len(".json")])
+    missing = sorted(
+        target
+        for target in targets
+        if f"{SNAPSHOT_MTIME_PREFIX}{target}.txt" not in texts
+    )
+    if missing:
+        raise GwsError(
+            "accepted baseline snapshot is missing for "
+            f"{', '.join(missing)}; recover it instead of creating a new "
+            "first baseline"
+        )
+
+
 def _payload(workspace: Path, generation: str) -> dict[str, typing.Any]:
     _timestamp(generation)
     files: list[dict[str, typing.Any]] = []
@@ -382,6 +450,7 @@ def _payload(workspace: Path, generation: str) -> dict[str, typing.Any]:
         if name.startswith(SNAPSHOT_MTIME_PREFIX):
             item["mtime_ns"] = path.stat().st_mtime_ns
         files.append(item)
+    _require_baseline_snapshots({item["path"]: item["text"] for item in files})
     return {"format": SNAPSHOT_FORMAT, "generation": generation, "files": files}
 
 
@@ -452,6 +521,10 @@ def _decode_snapshot(path: Path, name: str) -> dict[str, typing.Any]:
         total += item["size"]
         if total > MAX_TOTAL:
             raise GwsError("workspace exceeds size limit")
+    _require_baseline_snapshots({
+        item["path"]: item["text"]
+        for item in typing.cast("list[dict[str, typing.Any]]", files)
+    })
     return state
 
 
@@ -893,6 +966,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--sha256")
     p.add_argument("--size", type=int)
     p.add_argument("--expected", type=Path)
+    p = commands.add_parser("prior-report")
+    p.add_argument("--file", type=Path, required=True)
+    p.add_argument("--expected", type=Path, required=True)
+    p.add_argument("--kind", choices=("markdown", "doc"), required=True)
     p = commands.add_parser("verify-doc")
     p.add_argument("--file", type=Path, required=True)
     p.add_argument("--expected", type=Path, required=True)
@@ -1001,6 +1078,7 @@ _HANDLERS: dict[str, typing.Callable[[argparse.Namespace], object]] = {
         args.file, sha256=args.sha256, size=args.size, expected=args.expected
     ),
     "verify-doc": lambda args: verify_doc(args.file, args.expected),
+    "prior-report": lambda args: prior_report(args.file, args.expected, kind=args.kind),
     "project": _project_command,
     "context": lambda args: context(
         args.file, args.output, args.kind, drive_size=args.drive_size

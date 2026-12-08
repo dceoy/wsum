@@ -165,7 +165,9 @@ re-baselining), run manifests with `record-failure` and `close-run` (a run
 publishes only when every requested target has an outcome, and its report
 states its coverage, listing targets it did not observe), and evidence-bound
 material decisions (the report must cite the monitored URL and quote excerpts
-from the retained added text, with removed text quoted as `Removed: …`).
+from the retained added text, with removed text quoted as `Removed: …`; a
+passage present in both versions never counts, even when a long page is
+diffed by line set).
 
 **Not verified:** the environment's network-policy name (the lookup was not
 completed), scheduled Routines and unattended runs, Drive CSV and Drive

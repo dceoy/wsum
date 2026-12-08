@@ -16,6 +16,7 @@ from typing import Any
 
 import gws
 import pytest
+import workspace
 
 GENERATION = "20261009T000000Z"
 
@@ -1425,3 +1426,118 @@ def test_verify_doc_keeps_the_sign_before_a_currency_amount(tmp_path: Path) -> N
     exported.write_text("> Fee changed by $5 and +€3\n", encoding="utf-8")
     with pytest.raises(gws.GwsError, match="differs from canonical report"):
         gws.verify_doc(exported, canonical)
+
+
+# --- Review 6241726311 follow-ups ---
+
+
+@pytest.mark.parametrize(
+    ("canonical", "changed"),
+    [
+        ("Margin impact: -$5 million", "Margin impact: -€5 million"),
+        (
+            "Margin impact: \u2212\u20ac\u00a05 million",
+            "Margin impact: +\u20ac\u00a05 million",
+        ),
+        ("Fee: $ 5", "Fee: 5"),
+    ],
+)
+def test_verify_doc_keeps_currency_and_spaced_signs(
+    tmp_path: Path, canonical: str, changed: str
+) -> None:
+    expected = tmp_path / "report.md"
+    expected.write_text(f"> {canonical}\n", encoding="utf-8")
+    exported = tmp_path / "export.md"
+    exported.write_text(f"> {canonical}\n", encoding="utf-8")
+    assert gws.verify_doc(exported, expected)["verified"] is True
+    exported.write_text(f"> {changed}\n", encoding="utf-8")
+    with pytest.raises(gws.GwsError, match="differs from canonical report"):
+        gws.verify_doc(exported, expected)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        "internal/state/baselines/page2.json",
+        "internal/state/observations/page2.json",
+    ],
+)
+def test_pack_and_restore_refuse_a_lost_baseline_snapshot(
+    tmp_path: Path, record: str
+) -> None:
+    ws = _workspace(tmp_path)
+    path = ws / record
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"target_id": "page2", "pending_baseline_sha256": "a" * 64})
+    )
+    with pytest.raises(gws.GwsError, match="snapshot is missing for page2"):
+        gws.pack(ws, GENERATION, tmp_path / "stage")
+    files = [
+        _item("internal/state/snapshots/page.txt", mtime_ns=1_700_000_000_000_000_000),
+        _item(record, path.read_text()),
+    ]
+    snapshot, name = _named(tmp_path, _gzip(_state(files)))
+    with pytest.raises(gws.GwsError, match="snapshot is missing for page2"):
+        gws.restore(snapshot, name, tmp_path / "restored")
+
+
+def test_pack_accepts_observations_without_a_baseline_digest(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path)
+    observations = ws / "internal/state/observations"
+    observations.mkdir(parents=True)
+    (observations / "fresh.json").write_text(json.dumps({"baseline_sha256": None}))
+    (observations / "broken.json").write_text("{")
+    (observations / "page.json").write_text(json.dumps({"baseline_sha256": "a" * 64}))
+    assert gws.pack(ws, GENERATION, tmp_path / "stage")["name"]
+
+
+def test_prior_report_recognizes_a_copy_uploaded_before_coverage(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "ws"
+    (root / "internal/state").mkdir(parents=True)
+    report = root / "output/report/20261001T000000Z-deadbeef.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("# Web Update Report\n\nAlpha changed: -$5.\n")
+    uploaded = tmp_path / "uploaded.md"
+    uploaded.write_bytes(report.read_bytes())
+    workspace.close_run(root, run_id="20261001T000000Z-deadbeef")
+    with pytest.raises(gws.GwsError, match="size mismatch"):
+        gws.verify_download(uploaded, expected=report)
+    for kind in ("markdown", "doc"):
+        assert gws.prior_report(uploaded, report, kind=kind)["prior_version"] is True
+    edited = tmp_path / "edited.md"
+    edited.write_text("# Web Update Report\n\nAlpha changed: +$5.\n")
+    for kind in ("markdown", "doc"):
+        assert gws.prior_report(edited, report, kind=kind)["prior_version"] is False
+    empty = tmp_path / "empty.md"
+    empty.write_text("<!-- -->\n")
+    assert gws.prior_report(empty, report, kind="doc")["prior_version"] is False
+    assert gws.prior_report(report, uploaded, kind="markdown") == {
+        "prior_version": False,
+        "kind": "markdown",
+    }
+
+
+def test_prior_report_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    report = tmp_path / "report.md"
+    report.write_text(f"# R\n\n{gws.COVERAGE_START}\nx\n")
+    copy = tmp_path / "copy.md"
+    copy.write_text("# R\n")
+    result = _run(
+        monkeypatch,
+        capsys,
+        "prior-report",
+        "--file",
+        str(copy),
+        "--expected",
+        str(report),
+        "--kind",
+        "markdown",
+    )
+    assert result == {"kind": "markdown", "prior_version": True}
