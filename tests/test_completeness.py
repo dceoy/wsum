@@ -1553,8 +1553,10 @@ def test_swapped_prices_on_a_large_page_stay_visible_and_quotable() -> None:
     diff = str(result["diff"])
     assert result["diff_truncated"] is True
     assert monitor.REORDER_DIFF_NOTICE in diff
-    assert " Widget\n-$5\n+$7" in diff
-    assert " Gadget\n-$7\n+$5" in diff
+    assert (
+        f"@@ {monitor.REORDER_DIFF_NOTICE} @@\n Widget\n-$5\n Gadget\n-$7\n"
+        f"@@ {monitor.MOVED_TO_DIFF_NOTICE} @@\n Widget\n+$7\n Gadget\n+$5"
+    ) in diff
     _evidence(["Widget $7", "Removed: Widget $5", "Gadget $5"], new, old, diff)
 
 
@@ -1602,7 +1604,8 @@ def test_swap_beside_another_edit_on_a_large_page_stays_quotable() -> None:
     assert (
         f"@@ {monitor.LINE_SET_DIFF_NOTICE} @@\n-Updated May\n+Updated June\n" in diff
     )
-    assert f"@@ {monitor.REORDER_DIFF_NOTICE} @@\n {boilerplate}\n-$5\n+$7" in diff
+    assert f"@@ {monitor.REORDER_DIFF_NOTICE} @@\n {boilerplate}\n-$5\n" in diff
+    assert f"@@ {monitor.MOVED_TO_DIFF_NOTICE} @@\n {boilerplate}\n+$7\n" in diff
     _evidence(["$7", "Removed: $7", "Updated June"], new, old, diff)
     for excerpt in ("$9", "row 100", "term0 term1"):
         with pytest.raises(WorkspaceError, match="is not added text"):
@@ -1642,9 +1645,29 @@ def test_report_and_linked_text_never_match_inside_a_longer_number() -> None:
     )
 
 
-def test_adjacent_reordered_lines_are_listed_without_context() -> None:
+def test_adjacent_swap_lists_only_the_moved_line() -> None:
     diff = monitor.line_set_diff(["b", "a", "c"], ["a", "b", "c"])
-    assert diff.endswith("@@\n-a\n+b\n-b\n+a")
+    assert diff.endswith(
+        f"@@ {monitor.REORDER_DIFF_NOTICE} @@\n-a\n"
+        f"@@ {monitor.MOVED_TO_DIFF_NOTICE} @@\n b\n+a"
+    )
+    assert monitor.line_set_diff(["a"], ["a"]) == "--- previous\n+++ current"
+
+
+def test_block_move_on_a_large_page_lists_only_the_moved_block() -> None:
+    rows = [f"row {index}" for index in range(5000)]
+    block = [f"notice {index}" for index in range(10)]
+    old = "\n".join([*rows[:100], *block, *rows[100:]]) + "\n"
+    new = "\n".join([*rows[:4000], *block, *rows[4000:]]) + "\n"
+    diff = str(monitor.compare_text(new, old, max_diff_lines=50)["diff"])
+    assert f"@@ {monitor.REORDER_DIFF_NOTICE} @@\n row 99\n-notice 0\n" in diff
+    assert f"@@ {monitor.MOVED_TO_DIFF_NOTICE} @@\n row 3999\n+notice 0\n" in diff
+    assert "row 2000" not in diff
+    # Global counts are equal, so only the positional diff can admit these.
+    _evidence(["notice 3", "Removed: notice 3"], new, old, diff)
+    for excerpt in ("row 2000", "Removed: row 2000"):
+        with pytest.raises(WorkspaceError, match=r"is not (added|removed) text"):
+            _evidence([excerpt], new, old, diff)
 
 
 def test_line_set_sides_of_unequal_length_alternate() -> None:

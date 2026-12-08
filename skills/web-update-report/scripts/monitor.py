@@ -26,7 +26,8 @@ import tempfile
 import threading
 import urllib.request
 import xml.etree.ElementTree as ET  # ruff: ignore[suspicious-xml-etree-import]
-from collections import Counter
+from bisect import bisect_left
+from collections import Counter, defaultdict, deque
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -51,8 +52,9 @@ LINE_SET_DIFF_NOTICE = (
     "complexity limit exceeded: changed lines listed without positions"
 )
 REORDER_DIFF_NOTICE = (
-    "complexity limit exceeded: reordered lines listed in place of each other"
+    "complexity limit exceeded: moved lines at their previous positions"
 )
+MOVED_TO_DIFF_NOTICE = "complexity limit exceeded: moved lines at their new positions"
 _DEFAULT_TIMEOUT = 30.0
 _DEFAULT_MAX_REDIRECTS = 10
 _HTTP_FORBIDDEN = 403
@@ -2491,18 +2493,52 @@ def _split_line_set(
 
 
 def _moved_lines(current: Sequence[str], previous: Sequence[str]) -> list[str]:
-    """List shared lines whose position changed, in place of each other."""
-    changed = {
-        index
-        for index, pair in enumerate(zip(previous, current, strict=True))
-        if pair[0] != pair[1]
-    }
-    body: list[str] = []
-    for index in sorted(changed):
-        if index > 0 and index - 1 not in changed:
-            body.append(f" {current[index - 1]}")
-        body.extend((f"-{previous[index]}", f"+{current[index]}"))
-    return body
+    """List the shared lines that moved, at their previous then new positions.
+
+    The k-th occurrence of a line in one version is matched with its k-th
+    occurrence in the other; the longest run of matches kept in order is
+    unchanged, so moving one block lists only that block, never the lines it
+    shifted. This costs O(n log n) for the pages too large to diff.
+    """
+    positions: dict[str, deque[int]] = defaultdict(deque)
+    for index, line in enumerate(current):
+        positions[line].append(index)
+    target = [positions[line].popleft() for line in previous]
+    tails: list[int] = []
+    tail_indexes: list[int] = []
+    parents: list[int] = []
+    for index, position in enumerate(target):
+        rank = bisect_left(tails, position)
+        if rank == len(tails):
+            tails.append(position)
+            tail_indexes.append(index)
+        else:
+            tails[rank] = position
+            tail_indexes[rank] = index
+        parents.append(tail_indexes[rank - 1] if rank else -1)
+    kept: set[int] = set()
+    index = tail_indexes[-1] if tail_indexes else -1
+    while index >= 0:
+        kept.add(index)
+        index = parents[index]
+    moved = {index for index in range(len(previous)) if index not in kept}
+
+    def listing(lines: Sequence[str], indexes: set[int], sign: str) -> list[str]:
+        body: list[str] = []
+        for line_index in sorted(indexes):
+            if line_index > 0 and line_index - 1 not in indexes:
+                body.append(f" {lines[line_index - 1]}")
+            body.append(f"{sign}{lines[line_index]}")
+        return body
+
+    if not moved:
+        return []
+    return [
+        f"@@ {REORDER_DIFF_NOTICE} @@",
+        *listing(previous, moved, "-"),
+        f"@@ {MOVED_TO_DIFF_NOTICE} @@",
+        *listing(current, {target[index] for index in moved}, "+"),
+    ]
 
 
 def line_set_diff(
@@ -2516,9 +2552,10 @@ def line_set_diff(
 
     Removed and added lines alternate, so a bound reached early still keeps
     both sides of a large replacement. Lines both versions share but in
-    another order (a swapped price) have no line-set difference; they are
-    listed by position in a separate reorder section, so the change stays
-    visible even alongside added or removed lines.
+    another order (a swapped price) have no line-set difference; the lines
+    that moved are listed at their previous and then their new positions in
+    separate sections, so the change stays visible even alongside added or
+    removed lines, and lines a move merely shifted are not listed.
     """
     added, current_shared = _split_line_set(current_lines, previous_lines)
     removed, previous_shared = _split_line_set(previous_lines, current_lines)
@@ -2530,9 +2567,7 @@ def line_set_diff(
                 body.append(f"-{removed[index]}")
             if index < len(added):
                 body.append(f"+{added[index]}")
-    moved = _moved_lines(current_shared, previous_shared)
-    if moved or not body:
-        body.extend((f"@@ {REORDER_DIFF_NOTICE} @@", *moved))
+    body.extend(_moved_lines(current_shared, previous_shared))
     rendered, _ = _bounded_lines(
         ["--- previous", "+++ current", *body],
         max_diff_lines=max_diff_lines,
