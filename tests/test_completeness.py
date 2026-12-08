@@ -1461,7 +1461,7 @@ def test_text_scheme_needs_its_own_rendering_to_upgrade() -> None:
         previous,
         max_diff_lines=50,
         compare_navigation_markers=True,
-        text_scheme_current=previous,
+        text_scheme_currents=[previous],
     )
     assert upgraded["status"] == "unchanged"
     assert upgraded["baseline_upgrade"] is True
@@ -1640,3 +1640,48 @@ def test_baseline_moved_during_finalization_is_a_conflict(
         "action": "snapshot_conflict",
         "target_id": target_id,
     }
+
+
+def test_numbered_text_scheme_baseline_upgrades_without_a_review(
+    tmp_path: Path,
+) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    one, two, plain = (
+        "https://a.example/one",
+        "https://a.example/two",
+        "https://a.example/plain",
+    )
+    links: list[object] = [
+        {"url": one, "text": "Download"},
+        {"url": one, "text": "Download"},
+        {"url": two, "text": "Download"},
+        plain,
+    ]
+    run_id = _check(tmp_path, targets)
+    _ingest(tmp_path, targets, target_id, run_id, "Body\n", links=links)
+    close_run(tmp_path, run_id=run_id)
+
+    def digest(value: str) -> str:
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    # Commits between the bare and the label schemes removed exact duplicates
+    # first, then numbered repeated text: one -> Download, two -> Download #2.
+    second = digest("Download\n#2")
+    snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
+    snapshot.write_text(
+        "Body\n"
+        f"[a:href:sha256:{digest(one)}:text:sha256:{digest('Download')}]\n"
+        f"[a:href:sha256:{digest(two)}:text:sha256:{second}]\n"
+        f"[a:href:sha256:{digest(plain)}]\n",
+        encoding="utf-8",
+    )
+    run_id = _check(tmp_path, targets)
+    upgraded = _ingest(tmp_path, targets, target_id, run_id, "Body\n", links=links)
+    assert upgraded["action"] == "unchanged"
+    assert ":text:" not in snapshot.read_text()
+
+
+def test_navigation_texts_without_markers_match_exactly() -> None:
+    assert monitor._navigation_texts_match("Body", "Body")
+    assert not monitor._navigation_texts_match("Body", "Other")

@@ -670,18 +670,53 @@ def _navigation_identity(destination: str, label: str | None) -> tuple[str, str 
     return digest, hashlib.sha256(label.encode("utf-8")).hexdigest()
 
 
+def _legacy_text_entries(
+    entries: list[tuple[str, str | None]], *, numbered: bool
+) -> list[tuple[str, str | None]]:
+    """Return entries as an earlier ``text`` marker scheme labelled them.
+
+    The first scheme used the bare link text; a later one numbered repeated
+    text only after removing exact duplicates.
+    """
+    bare = [
+        (destination, None if label is None else label.split("\n", 1)[0])
+        for destination, label in entries
+    ]
+    if not numbered:
+        return bare
+    result: list[tuple[str, str | None]] = []
+    occurrences: dict[str, int] = {}
+    for entry in dict.fromkeys(bare):
+        destination, label = entry
+        if label is not None:
+            occurrences[label] = occurrences.get(label, 0) + 1
+            if occurrences[label] > 1:
+                label = f"{label}\n#{occurrences[label]}"
+        result.append((destination, label))
+    return result
+
+
 def _include_navigation_links(
-    text: str, links: LinkCollection, path: Path | None, *, scheme: str = "label"
+    text: str,
+    links: LinkCollection,
+    path: Path | None,
+    *,
+    legacy: str | None = None,
 ) -> str:
     """Add externally extracted navigation URLs to normalized text and links.
 
-    ``scheme="text"`` renders the earlier ``text`` markers instead (the bare
-    link-text digest, without occurrence numbers), so a baseline saved in that
-    scheme can be compared without discarding its destination-to-text binding.
+    ``legacy`` (``"bare"`` or ``"numbered"``) renders an earlier ``text``
+    marker scheme instead, so a baseline saved in that scheme can be compared
+    without discarding its destination-to-text binding.
     """
     navigation_links = _read_navigation_entries(path)
     if not navigation_links:
         return text
+    if legacy is not None:
+        navigation_links = _legacy_text_entries(
+            navigation_links, numbered=legacy == "numbered"
+        )
+    scheme = "label" if legacy is None else "text"
     existing = {
         (match.group(1), match.group(2))
         for match in _NAVIGATION_LINK_MARKER_RE.finditer(text)
@@ -689,12 +724,7 @@ def _include_navigation_links(
     markers: list[str] = []
     for destination, label in navigation_links:
         _collect_link(links, destination)
-        identity = _navigation_identity(
-            destination,
-            label.split("\n", 1)[0]
-            if label is not None and scheme == "text"
-            else label,
-        )
+        identity = _navigation_identity(destination, label)
         if identity not in existing:
             digest, label_digest = identity
             markers.append(
@@ -2591,6 +2621,12 @@ def _strip_navigation_labels(text: str) -> str:
     return "\n".join(lines)
 
 
+def _navigation_texts_match(current: str, previous: str) -> bool:
+    """Return whether two texts are equal up to incidental marker placement."""
+    pair = _navigation_comparison_pair(current, previous)
+    return current == previous if pair is None else pair[0] == pair[1]
+
+
 def compare_text(
     current: str,
     previous: str | None,
@@ -2598,12 +2634,13 @@ def compare_text(
     max_diff_lines: int,
     max_diff_bytes: int = _DEFAULT_MAX_DIFF_BYTES,
     compare_navigation_markers: bool = False,
-    text_scheme_current: str | None = None,
+    text_scheme_currents: Sequence[str] = (),
 ) -> dict[str, object]:
     """Return baseline/unchanged/changed metadata and a bounded unified diff.
 
-    ``text_scheme_current`` is ``current`` rendered with the earlier ``text``
-    link markers; it is required to upgrade a baseline saved in that scheme.
+    ``text_scheme_currents`` are ``current`` rendered with each earlier
+    ``text`` link-marker variant; one is required to upgrade a baseline saved
+    in that scheme, and the baseline is compared with the variant it matches.
     """
     if max_diff_lines <= 0 or max_diff_bytes <= 0:
         raise MonitorError("numeric limits must be positive")
@@ -2630,10 +2667,17 @@ def compare_text(
         compare_navigation_markers
         and _NAVIGATION_LABEL_RE.search(previous) is None
         and _NAVIGATION_LABEL_RE.search(current) is not None
-        and (text_scheme_current is not None or not text_scheme)
+        and (bool(text_scheme_currents) or not text_scheme)
     )
-    if label_upgrade and text_scheme_current is not None and text_scheme:
-        comparison_current = text_scheme_current
+    if label_upgrade and text_scheme:
+        comparison_current = next(
+            (
+                rendering
+                for rendering in text_scheme_currents
+                if _navigation_texts_match(rendering, previous)
+            ),
+            text_scheme_currents[0],
+        )
     elif label_upgrade:
         comparison_current = _strip_navigation_labels(current)
         comparison_previous = _strip_navigation_labels(previous)
@@ -2804,12 +2848,15 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             _normalization_content_type(document) in _HTML_CONTENT_TYPES
             or navigation_path is not None
         ),
-        text_scheme_current=(
-            _include_navigation_links(
-                page_text, LinkCollection(), navigation_path, scheme="text"
-            )
+        text_scheme_currents=(
+            [
+                _include_navigation_links(
+                    page_text, LinkCollection(), navigation_path, legacy=legacy
+                )
+                for legacy in ("bare", "numbered")
+            ]
             if previous is not None and _TEXT_LABEL_RE.search(previous)
-            else None
+            else ()
         ),
     )
     if args.output:
