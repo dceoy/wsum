@@ -16,6 +16,7 @@ from workspace import WorkspaceError, check, close_run, finalize, record_failure
 
 _A = "https://a.example/"
 _B = "https://b.example/"
+_GAMMA = "https://c.example/"
 
 
 def _fail(*_args: object) -> NoReturn:
@@ -227,16 +228,24 @@ def test_close_run_waits_for_pending_reviews(tmp_path: Path) -> None:
 
 
 def test_later_check_supersedes_or_removes_open_targets(tmp_path: Path) -> None:
-    targets = _targets(tmp_path)
+    targets = _targets(
+        tmp_path, f"Alpha,{_A},true\nBeta,{_B},true\nGamma,{_GAMMA},true\n"
+    )
     ids = _ids(targets)
+    _baselines(tmp_path, targets)
     first = _check(tmp_path, targets)
-    _targets(tmp_path, f"Alpha,{_A},true\n")
+    review = _ingest(tmp_path, targets, ids[_GAMMA], first, "Limit is 5.\n")
+    assert review["action"] == "review"
+    _targets(tmp_path, f"Alpha,{_A},true\nGamma,{_GAMMA},true\n")
     second = _check(tmp_path, targets)
 
+    # The pending review keeps the first run open, so its outcomes stay visible.
     assert _outcomes(tmp_path, first) == {
         ids[_A]: {"action": "superseded", "reason": f"observed by run {second}"},
         ids[_B]: {"action": "removed"},
+        ids[_GAMMA]: {"action": "review"},
     }
+    workspace.discard_pending(tmp_path, ids[_GAMMA])
     closed = close_run(tmp_path, run_id=first)
     assert closed["report_path"] is None
     assert [
@@ -792,3 +801,16 @@ def test_close_run_reports_manifest_removal_failure(
     monkeypatch.setattr(Path, "unlink", _fail)
     with pytest.raises(WorkspaceError, match="cannot remove run manifest"):
         close_run(tmp_path, run_id=run_id)
+
+
+def test_check_closes_resolved_runs_without_reports(tmp_path: Path) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    runs = _state(tmp_path) / "runs"
+    run_id = ""
+    for _ in range(3):
+        run_id = _check(tmp_path, targets)
+        _ingest(tmp_path, targets, target_id, run_id, "Limit is 10.\n")
+    assert [path.name for path in runs.iterdir()] == [f"{run_id}.json"]
+    _check(tmp_path, targets)
+    assert len(list(runs.iterdir())) == 1

@@ -2474,6 +2474,10 @@ def check(
         if target["action"] != "skip_disabled"
     }
     _reconcile_open_runs(state, active_ids, active_ids - pending_ids, run_id)
+    for open_run_id in _open_run_ids(state):
+        # Earlier runs that are now fully resolved (including runs with no
+        # report) are closed here, so their manifests never accumulate.
+        close_run(root, run_id=open_run_id)
     outcomes: list[dict[str, object]] = list(retained_reviews)
     for target in configured_targets:
         if str(target["target_id"]) in pending_ids:
