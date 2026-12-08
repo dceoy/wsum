@@ -942,3 +942,42 @@ def test_repeated_link_labels_are_bound_to_their_occurrence(tmp_path: Path) -> N
         ("https://a.example/one", "Download"),
         ("https://a.example/two", "Download\n#2"),
     ]
+
+
+def test_lost_legacy_baseline_with_an_observation_fails_closed(tmp_path: Path) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    _baselines(tmp_path, targets)
+    (_state(tmp_path) / "snapshots" / f"{target_id}.txt").unlink()
+    (_state(tmp_path) / "baselines" / f"{target_id}.json").unlink()
+    run_id = _check(tmp_path, targets)
+
+    with pytest.raises(WorkspaceError, match="baseline snapshot is missing"):
+        _ingest(tmp_path, targets, target_id, run_id, "Limit is 5.\n")
+
+
+def test_change_with_an_omitted_diff_can_be_finalized(tmp_path: Path) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    old = "".join(f"row {index}\n" for index in range(2001))
+    run_id = _check(tmp_path, targets)
+    _ingest(tmp_path, targets, target_id, run_id, old)
+    close_run(tmp_path, run_id=run_id)
+    run_id = _check(tmp_path, targets)
+    review = _ingest(tmp_path, targets, target_id, run_id, old + "Limit is 5.\n")
+    assert review["action"] == "review"
+    assert "diff omitted" in str(
+        workspace._read_pending(_state(tmp_path), target_id)["diff"]
+    )
+
+    result = finalize(
+        tmp_path,
+        {
+            "target_id": target_id,
+            "revision": review["revision"],
+            "material": True,
+            "report": f"## Alpha\n\n{_A}\n\n> Limit is 5.\n",
+            "evidence": ["Limit is 5."],
+        },
+    )
+    assert result["action"] == "finalized"
