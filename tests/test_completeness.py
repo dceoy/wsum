@@ -206,9 +206,10 @@ def test_interrupted_run_stays_open_until_each_target_is_terminal(
     report = Path(str(closed["report_path"])).read_text(encoding="utf-8")
     assert "## Targets not observed in this run" in report
     assert "- Beta (error: fetch timed out)" in report
-    assert close_run(tmp_path, run_id=run_id) == closed
+    assert not (_state(tmp_path) / "runs" / f"{run_id}.json").exists()
+    assert close_run(tmp_path, run_id=run_id) == {**closed, "not_observed": []}
     assert Path(str(closed["report_path"])).read_text(encoding="utf-8") == report
-    with pytest.raises(WorkspaceError, match="closed"):
+    with pytest.raises(WorkspaceError, match="no open manifest"):
         _ingest(tmp_path, targets, ids[_B], run_id, "Limit is 10.\n")
 
 
@@ -289,6 +290,8 @@ def test_close_run_replaces_an_interrupted_coverage_section(tmp_path: Path) -> N
     section = workspace._coverage_section([{"name": "Beta", "action": "removed"}])
     workspace._write_coverage(tmp_path, "20261001T000000Z-deadbeef", section)
     text = report.read_text()
+    workspace._write_coverage(tmp_path, "20261001T000000Z-deadbeef", section)
+    assert report.read_text() == text
     assert "old" not in text
     assert text.count("wsum:coverage:start") == 1
     report.write_text("# Report\n\n<!-- wsum:coverage:start -->\nbroken\n")
@@ -323,7 +326,7 @@ def test_ingest_requires_a_run_requesting_the_target(tmp_path: Path) -> None:
     targets = _targets(tmp_path, f"Alpha,{_A},true\n")
     target_id = _ids(targets)[_A]
     _state(tmp_path).mkdir(parents=True)
-    with pytest.raises(WorkspaceError, match="no manifest"):
+    with pytest.raises(WorkspaceError, match="no open manifest"):
         _ingest(tmp_path, targets, target_id, "20261001T000000Z-deadbeef", "x\n")
     run_id = _check(tmp_path, targets)
     _targets(tmp_path, f"Alpha,{_A},true\nBeta,{_B},true\n")
@@ -353,7 +356,6 @@ def test_record_failure_truncates_long_reasons(tmp_path: Path) -> None:
     [
         ({"schema": "other"}, None),
         ({"extra": 1}, None),
-        ({"closed": "no"}, None),
         ({"targets": "none"}, None),
         (None, ("!bad", {"name": "x", "outcome": None})),
         (None, ("x", "entry")),
@@ -779,3 +781,14 @@ def test_label_upgrade_conflict_keeps_the_baseline(tmp_path: Path) -> None:
         candidate_data=b"x",
     )
     assert result["action"] == "snapshot_conflict"
+
+
+def test_close_run_reports_manifest_removal_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    run_id = _check(tmp_path, targets)
+    record_failure(tmp_path, run_id=run_id, target_id=_ids(targets)[_A], reason="x")
+    monkeypatch.setattr(Path, "unlink", _fail)
+    with pytest.raises(WorkspaceError, match="cannot remove run manifest"):
+        close_run(tmp_path, run_id=run_id)

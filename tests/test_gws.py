@@ -1028,7 +1028,6 @@ def test_observation_identity_survives_drive_snapshot_restore(tmp_path: Path) ->
         {
             "schema": "wsum.run/1",
             "run_id": run_id,
-            "closed": False,
             "targets": {target_id: {"name": "Example", "outcome": None}},
         },
     )

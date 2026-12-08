@@ -6322,7 +6322,6 @@ def _open_run(root: Path, targets: Path, run_id: str = _RUN_ID) -> str:
         {
             "schema": "wsum.run/1",
             "run_id": run_id,
-            "closed": False,
             "targets": {
                 str(target["target_id"]): {"name": str(target["name"]), "outcome": None}
                 for target in workspace.load_targets(targets)

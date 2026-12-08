@@ -916,10 +916,9 @@ def _read_run_manifest(state: Path, run_id: str) -> dict[str, Any] | None:
     manifest = cast("dict[str, Any]", value)
     targets = manifest.get("targets")
     if (
-        set(manifest) != {"schema", "run_id", "closed", "targets"}
+        set(manifest) != {"schema", "run_id", "targets"}
         or manifest["schema"] != _RUN_SCHEMA
         or manifest["run_id"] != run_id
-        or type(manifest["closed"]) is not bool
         or not isinstance(targets, dict)
     ):
         raise WorkspaceError("run manifest is invalid")
@@ -942,6 +941,15 @@ def _write_run_manifest(state: Path, manifest: Mapping[str, Any]) -> None:
     _write_state_json(path, manifest, "run manifest")
 
 
+def _remove_run_manifest(state: Path, run_id: str) -> None:
+    path = cast("Path", _run_manifest_path(state, run_id, create=False))
+    try:
+        path.unlink()
+        _fsync_directory(path.parent)
+    except OSError as exc:
+        raise WorkspaceError("cannot remove run manifest") from exc
+
+
 def _open_run_ids(state: Path) -> list[str]:
     directory = _state_subdirectory(state, _RUN_DIR, create=False)
     if directory is None:
@@ -953,9 +961,8 @@ def _open_run_ids(state: Path) -> list[str]:
         if not entry.name.endswith(".json"):
             raise WorkspaceError("unexpected run directory entry")
         run_id = _validate_run_id(entry.name[:-5])
-        manifest = _read_run_manifest(state, run_id)
-        if manifest is not None and not manifest["closed"]:
-            run_ids.append(run_id)
+        _read_run_manifest(state, run_id)
+        run_ids.append(run_id)
     return run_ids
 
 
@@ -992,9 +999,10 @@ def _run_target_entry(
     """Return an open run manifest and its entry for one requested target."""
     manifest = _read_run_manifest(state, run_id)
     if manifest is None:
-        raise WorkspaceError("run has no manifest; use the run_id returned by check")
-    if manifest["closed"]:
-        raise WorkspaceError("run is already closed")
+        raise WorkspaceError(
+            "run has no open manifest; use the run_id returned by check "
+            "(closed runs accept no further outcomes)"
+        )
     entry = manifest["targets"].get(target_id)
     if entry is None:
         raise WorkspaceError("target was not requested by this run")
@@ -1138,9 +1146,11 @@ def close_run(workspace: str | Path, *, run_id: str) -> dict[str, object]:
         candidate = _report_dir(root) / f"{run_id}.md"
         if _read_optional_report(_report_path(_report_dir(root), run_id)) is not None:
             report_path = str(candidate)
-    if manifest is not None and not manifest["closed"]:
-        manifest["closed"] = True
-        _write_run_manifest(state, manifest)
+    if manifest is not None:
+        # Closing removes the manifest: the report already carries its
+        # coverage, ingest rejects a run without one, and retained manifests
+        # would grow the workspace without bound.
+        _remove_run_manifest(state, run_id)
     return {
         "action": "run_closed",
         "run_id": run_id,
@@ -2546,7 +2556,6 @@ def check(
             {
                 "schema": _RUN_SCHEMA,
                 "run_id": run_id,
-                "closed": False,
                 "targets": requested,
             },
         )
