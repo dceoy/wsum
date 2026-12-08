@@ -409,13 +409,13 @@ def test_verify_doc_normalizes_docs_round_trip(tmp_path: Path) -> None:
     exported.write_bytes(_DOC_EXPORT.encode("utf-8"))
     result = gws.verify_doc(exported, canonical)
     assert result["verified"] is True
-    assert result["tokens"] == 74
+    assert result["tokens"] == 78
     for old, new in (("2.0 released", "3.0 released"), ("Step one", "Step")):
         exported.write_bytes(_DOC_EXPORT.replace(old, new).encode("utf-8"))
         with pytest.raises(gws.GwsError, match="differs from canonical report"):
             gws.verify_doc(exported, canonical)
     exported.write_bytes(_DOC_EXPORT.encode("utf-8") + b" extra")
-    with pytest.raises(gws.GwsError, match="at token 74"):
+    with pytest.raises(gws.GwsError, match="at token 78"):
         gws.verify_doc(exported, canonical)
     exported.write_bytes(b"\xff\xfe")
     with pytest.raises(gws.GwsError, match="exported Doc is not UTF-8"):
@@ -452,6 +452,27 @@ def test_verify_doc_normalizes_list_numbers_entities_and_tags(tmp_path: Path) ->
     )
     with pytest.raises(gws.GwsError, match="differs from canonical report"):
         gws.verify_doc(exported, canonical)
+
+
+def test_verify_doc_keeps_signs_and_operators(tmp_path: Path) -> None:
+    canonical = tmp_path / "report.md"
+    canonical.write_text(
+        "> Margin changed by \u22125% and limit = 10 \u2264 cap\n", encoding="utf-8"
+    )
+    exported = tmp_path / "export.md"
+    exported.write_text(
+        "> Margin changed by \u22125% and limit \\= 10 \u2264 cap", encoding="utf-8"
+    )
+    assert gws.verify_doc(exported, canonical)["verified"] is True
+    for old, new in (("\u22125", "+5"), ("\\=", "<"), ("\u2264", "\u2265")):
+        exported.write_text(
+            "> Margin changed by \u22125% and limit \\= 10 \u2264 cap".replace(
+                old, new
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(gws.GwsError, match="differs from canonical report"):
+            gws.verify_doc(exported, canonical)
 
 
 def test_verify_doc_cli(
@@ -588,7 +609,15 @@ def test_project_sheet_csv_export(tmp_path: Path) -> None:
         b"B,https://example.org,,2,FALSE,"
     )
     dest = tmp_path / "targets.csv"
-    assert gws.project_sheet_csv(export, dest, core) == 1
+    values = tmp_path / "values.json"
+    # Shape captured live from Sheets get_values: trailing empties omitted.
+    rows = [
+        ["name", "url", "keywords", "priority", "enabled", "notes"],
+        ["A", "https://example.com", 'x, "y"', "1", "TRUE", "ignored"],
+        ["B", "https://example.org", "", "2", "FALSE"],
+    ]
+    values.write_text(json.dumps({"range": "S!A1:Z1000", "values": rows}))
+    assert gws.project_sheet_csv(export, dest, core, values=values) == 1
     assert dest.read_text().splitlines() == [
         "name,url,publisher,category,keywords,priority,enabled",
         'A,https://example.com,,,"x, ""y""",1,TRUE',
@@ -596,10 +625,36 @@ def test_project_sheet_csv_export(tmp_path: Path) -> None:
     ]
     export.write_bytes(b"")
     with pytest.raises(gws.GwsError, match="non-empty"):
-        gws.project_sheet_csv(export, dest, core)
+        gws.project_sheet_csv(export, dest, core, values=values)
     export.write_bytes(b"\xff")
     with pytest.raises(gws.GwsError, match="UTF-8"):
-        gws.project_sheet_csv(export, dest, core)
+        gws.project_sheet_csv(export, dest, core, values=values)
+
+
+def test_project_sheet_csv_rejects_truncated_export(tmp_path: Path) -> None:
+    core = _stub_core(tmp_path)
+    dest = tmp_path / "targets.csv"
+    dest.write_text("previous")
+    export = tmp_path / "export.csv"
+    # A complete row for A, cut before B's row: valid CSV, missing a target.
+    export.write_bytes(b"name,url,enabled\r\nA,https://a.example,TRUE\r\n")
+    values = tmp_path / "values.json"
+    full = [
+        ["name", "url", "enabled"],
+        ["A", "https://a.example", "TRUE"],
+        ["B", "https://b.example", "TRUE"],
+    ]
+    values.write_text(json.dumps({"values": full}))
+    with pytest.raises(gws.GwsError, match="does not match Sheets values at row 3"):
+        gws.project_sheet_csv(export, dest, core, values=values)
+    export.write_bytes(b"name,url,enabled\r\nA,https://a.example,FALSE\r\n")
+    values.write_text(json.dumps({"values": full[:2]}))
+    with pytest.raises(gws.GwsError, match="at row 2"):
+        gws.project_sheet_csv(export, dest, core, values=values)
+    values.write_text(json.dumps({"values": [["name", "url"], ["A", 1]]}))
+    with pytest.raises(gws.GwsError, match="formatted strings"):
+        gws.project_sheet_csv(export, dest, core, values=values)
+    assert dest.read_text() == "previous"
 
 
 def test_project_sheet_json_boolean_cells(tmp_path: Path) -> None:
@@ -894,6 +949,10 @@ def test_cli_argument_errors(
     )
     export = tmp_path / "export.csv"
     export.write_text("name,url\nA,https://example.com\n")
+    sheet_values = tmp_path / "values.json"
+    sheet_values.write_text(
+        json.dumps({"values": [["name", "url"], ["A", "https://example.com"]]})
+    )
     core = _stub_core(tmp_path)
     assert _run(
         monkeypatch,
@@ -901,11 +960,22 @@ def test_cli_argument_errors(
         "project",
         "--sheet-csv",
         str(export),
+        "--sheet-values",
+        str(sheet_values),
         "--targets",
         str(tmp_path / "t.csv"),
         "--core-skill-dir",
         str(core),
     ) == {"target_groups": 1}
+    assert "must be used together" in _fails(
+        monkeypatch,
+        capsys,
+        "project",
+        "--sheet-csv",
+        str(export),
+        "--targets",
+        str(tmp_path / "t.csv"),
+    )
     assert "requires --drive-csv" in _fails(
         monkeypatch,
         capsys,

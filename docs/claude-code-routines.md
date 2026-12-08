@@ -33,7 +33,9 @@ Context source: <OPTIONAL_DOC_OR_DRIVE_MD_URL>
 ```
 
 The optional last line may be omitted. The skill exports the first worksheet
-of a Spreadsheet as CSV through Drive. No tab name or A1 range is needed.
+of a Spreadsheet as CSV through Drive and cross-checks it against the Sheets
+`get_values` reading of the same tab; any mismatch fails closed. No tab name
+or A1 range is needed.
 
 ## Drive persistence
 
@@ -106,7 +108,8 @@ Claude Code on the web is a supported runtime profile for
   `download_file_content` round-trip byte-exact (SHA-256) for a 159 KB UTF-8
   text and a 130 KB gzip file; folder creation, `parentId` listing and
   `trash_file` work.
-- A Spreadsheet's first tab exports as CSV to disk exactly; a Google Doc
+- A Spreadsheet's first tab exports as CSV to disk exactly and matches the
+  Sheets `get_values` reading of that tab (a truncated export was rejected); a Google Doc
   exports as `text/plain` for context; a Markdown upload with conversion
   enabled becomes a Google Doc whose `text/markdown` export passes
   `verify-doc`.

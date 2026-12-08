@@ -165,7 +165,13 @@ _DOC_SELF_LINK_RE = re.compile(r"\[([^\]\s]+)\]\(\1\)")
 _DOC_FENCE_RE = re.compile(r"^[ \t]*(?:```|~~~).*$", re.MULTILINE)
 _DOC_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
 _DOC_LIST_MARKER_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+", re.MULTILINE)
-_DOC_TOKEN_RE = re.compile(r"[^\W_]+")
+_DOC_QUOTE_RE = re.compile(r"^[ \t]*(?:>[ \t]?)+", re.MULTILINE)
+# Words keep a directly attached sign (``-5``, ``+5``, ``\u22125``, ``\u00b15``), and
+# percent and comparison symbols are tokens, so a reversed sign or operator
+# changes the comparison instead of disappearing with the punctuation.
+_DOC_TOKEN_RE = re.compile(
+    r"(?:[+\-\u2212\u00b1](?=\d))?[^\W_]+|[%<>=\u2264\u2265\u2260]"
+)
 
 
 def _doc_tokens(content: bytes, label: str) -> list[str]:
@@ -175,8 +181,10 @@ def _doc_tokens(content: bytes, label: str) -> list[str]:
     info strings, rewrites autolinks as ``[url](url)``, adds backslash
     escapes, trailing spaces and table-delimiter colons, drops blank lines,
     renumbers ordered lists, decodes HTML entities, and replaces inline HTML
-    tags. Those rewrites are normalized identically on both sides; any other
-    difference in the ordered word sequence fails closed.
+    tags. Those rewrites are normalized identically on both sides, and
+    blockquote markers are dropped. Number signs and comparison symbols are
+    kept, so a reversed meaning such as ``-5%`` versus ``+5%`` fails; any
+    other difference in the ordered token sequence fails closed.
 
     Returns:
         The ordered word and number tokens of the readable text.
@@ -194,7 +202,7 @@ def _doc_tokens(content: bytes, label: str) -> list[str]:
     text = _DOC_AUTOLINK_RE.sub(r"\1", text)
     text = _DOC_SELF_LINK_RE.sub(r"\1", text)
     text = html.unescape(_DOC_TAG_RE.sub(" ", text))
-    text = _DOC_LIST_MARKER_RE.sub("", text)
+    text = _DOC_LIST_MARKER_RE.sub("", _DOC_QUOTE_RE.sub("", text))
     tokens = _DOC_TOKEN_RE.findall(text)
     if not tokens:
         raise GwsError(f"{label} has no readable text")
@@ -638,9 +646,60 @@ def project(sheet: Path, destination: Path, core_skill: Path) -> int:
     return project_rows(_sheet_rows(raw), destination, core_skill)
 
 
-def project_sheet_csv(source: Path, destination: Path, core_skill: Path) -> int:
-    """Project a Drive ``text/csv`` export of a Spreadsheet's first worksheet."""
-    return project_rows(_sheet_csv_rows(source), destination, core_skill)
+def _trimmed_rows(rows: list[list[typing.Any]]) -> list[list[str]]:
+    """Drop the trailing empty cells and rows that Sheets values omit."""
+    trimmed: list[list[str]] = []
+    for row in rows:
+        cells = list(row)
+        while cells and not cells[-1]:
+            cells.pop()
+        trimmed.append(cells)
+    while trimmed and not trimmed[-1]:
+        trimmed.pop()
+    return trimmed
+
+
+def _check_sheet_export(rows: list[list[typing.Any]], values: Path) -> None:
+    """Require a CSV export to match an independent Sheets values read.
+
+    The Drive export of a native Sheet has no byte size or digest to check
+    against, so a truncated export would otherwise look like a valid shorter
+    table. Both channels return formatted cell strings for the same worksheet;
+    any difference beyond omitted trailing empty cells and rows fails closed.
+
+    Raises:
+        GwsError: If the values are malformed or differ from the export.
+    """
+    reference = _sheet_rows(_load_json(values, MAX_TARGET_CSV * 4, "Sheet values"))
+    if any(not isinstance(cell, str) for row in reference for cell in row):
+        raise GwsError("Sheet values must be formatted strings")
+    expected = _trimmed_rows(reference)
+    actual = _trimmed_rows(rows)
+    if actual != expected:
+        index = next(
+            (
+                position
+                for position, pair in enumerate(zip(actual, expected, strict=False))
+                if pair[0] != pair[1]
+            ),
+            min(len(actual), len(expected)),
+        )
+        raise GwsError(
+            f"Sheet CSV export does not match Sheets values at row {index + 1}"
+        )
+
+
+def project_sheet_csv(
+    source: Path, destination: Path, core_skill: Path, *, values: Path
+) -> int:
+    """Project a Drive ``text/csv`` export of a Spreadsheet's first worksheet.
+
+    Returns:
+        The number of projected target groups.
+    """
+    rows = _sheet_csv_rows(source)
+    _check_sheet_export(rows, values)
+    return project_rows(rows, destination, core_skill)
 
 
 def project_csv(
@@ -838,6 +897,7 @@ def _parser() -> argparse.ArgumentParser:
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--sheet-json", type=Path)
     source.add_argument("--sheet-csv", type=Path)
+    p.add_argument("--sheet-values", type=Path)
     source.add_argument("--csv", type=Path)
     source.add_argument("--drive-csv", type=Path)
     p.add_argument("--drive-size", type=int)
@@ -889,10 +949,17 @@ def _project_command(args: argparse.Namespace) -> dict[str, int]:
         raise GwsError("Drive CSV metadata requires --drive-csv")
     if args.drive_csv is not None and args.drive_size is None:
         raise GwsError("Drive CSV requires --drive-size")
+    if (args.sheet_csv is None) != (args.sheet_values is None):
+        raise GwsError("--sheet-csv and --sheet-values must be used together")
     if args.sheet_json is not None:
         count = project(args.sheet_json, args.targets, args.core_skill_dir)
     elif args.sheet_csv is not None:
-        count = project_sheet_csv(args.sheet_csv, args.targets, args.core_skill_dir)
+        count = project_sheet_csv(
+            args.sheet_csv,
+            args.targets,
+            args.core_skill_dir,
+            values=args.sheet_values,
+        )
     else:
         count = project_csv(
             args.drive_csv if args.drive_csv is not None else args.csv,

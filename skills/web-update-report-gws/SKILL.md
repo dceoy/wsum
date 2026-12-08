@@ -158,7 +158,9 @@ visible through `.claude/skills`:
   `download_file_content` read back byte-exact (SHA-256); folder create,
   `parentId` listing, and `trash_file`.
 - Google Spreadsheet input through the Drive CSV export of the first tab
-  (landed on disk exactly; CRLF and quoting preserved).
+  (landed on disk exactly; CRLF and quoting preserved), cross-checked
+  against Sheets `get_values` for the same tab (identical formatted strings;
+  a truncated export was rejected).
 - Google Doc context through the `text/plain` export plus `gws.py context`.
 - Report delivery as a Markdown file (byte-exact) and as a native Google Doc
   converted from it (`verify-doc` passed on the export).
@@ -197,20 +199,20 @@ root also bundles the core `scripts/workspace.py`. Every command prints one
 JSON object and exits 1 with `gws: <reason>` on failure. Keep all downloads,
 staging files and listings outside the workspace.
 
-| Command                                                                                    | Purpose                                                |
-| ------------------------------------------------------------------------------------------ | ------------------------------------------------------ |
-| `file-ref --file F`                                                                        | Print `base64Content`, `sha256`, `size` for an upload. |
-| `verify-download --file F (--expected ORIG \| --sha256 H [--size N])`                      | Byte-exact read-back check.                            |
-| `verify-doc --file EXPORT --expected REPORT`                                               | Readable-text check of a Google Doc copy.              |
-| `project (--sheet-csv \| --sheet-json \| --csv \| --drive-csv --drive-size N) --targets T` | Validate and project targets.                          |
-| `context --kind doc\|markdown --file F --output O [--drive-size N]`                        | Normalize optional context.                            |
-| `folder-binding --file F --parent-id P --workspaces-id W --reports-id R [--create]`        | Create or check the folder binding.                    |
-| `snapshots --listing L`                                                                    | Pick the active generation and plan retention.         |
-| `next-generation --listing L --expected E [--workspace W --committed C]`                   | Guard the Drive identity and detect changes.           |
-| `pack --workspace W --generation G --out-dir D`                                            | Write one immutable snapshot.                          |
-| `restore --snapshot S --name N --workspace W`                                              | Verify and restore a snapshot into a new directory.    |
-| `ledger-validate --ledger L --reports-dir R`                                               | Validate delivery state.                               |
-| `ledger --ledger L --report R [--record]`                                                  | Plan or record report delivery.                        |
+| Command                                                                                                       | Purpose                                                                            |
+| ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `file-ref --file F`                                                                                           | Print `base64Content`, `sha256`, `size` for an upload.                             |
+| `verify-download --file F (--expected ORIG \| --sha256 H [--size N])`                                         | Byte-exact read-back check.                                                        |
+| `verify-doc --file EXPORT --expected REPORT`                                                                  | Readable-text check of a Google Doc copy (word, number, sign and operator tokens). |
+| `project (--sheet-csv C --sheet-values V \| --sheet-json \| --csv \| --drive-csv --drive-size N) --targets T` | Validate and project targets.                                                      |
+| `context --kind doc\|markdown --file F --output O [--drive-size N]`                                           | Normalize optional context.                                                        |
+| `folder-binding --file F --parent-id P --workspaces-id W --reports-id R [--create]`                           | Create or check the folder binding.                                                |
+| `snapshots --listing L`                                                                                       | Pick the active generation and plan retention.                                     |
+| `next-generation --listing L --expected E [--workspace W --committed C]`                                      | Guard the Drive identity and detect changes.                                       |
+| `pack --workspace W --generation G --out-dir D`                                                               | Write one immutable snapshot.                                                      |
+| `restore --snapshot S --name N --workspace W`                                                                 | Verify and restore a snapshot into a new directory.                                |
+| `ledger-validate --ledger L --reports-dir R`                                                                  | Validate delivery state.                                                           |
+| `ledger --ledger L --report R [--record]`                                                                     | Plan or record report delivery.                                                    |
 
 After restore or initialization, validate the complete delivery ledger before
 projection, pending reconciliation, or any monitoring transition. Run this even
@@ -386,9 +388,16 @@ Resolve the supplied input on **every run**, before pending review or monitoring
    `--csv` or a rendered preview to bypass the check.
 3. **Google Spreadsheet URL or ID:** resolve the exact spreadsheet ID. By
    default call `download_file_content` with `exportMimeType: text/csv`,
-   which exports the **first worksheet by tab order** byte-exact to disk, and
-   project with `--sheet-csv "$DOWNLOADED"`. An empty or non-target first
-   worksheet is a validation error, not permission to guess a different tab.
+   which exports the **first worksheet by tab order** byte-exact to disk.
+   Then cross-check that tab through a second channel: call Sheets
+   `get_spreadsheet`, take the title of the sheet at index 0, call
+   `get_values` with that quoted title as the range, and save the response
+   unedited as `{"values":[[...],...]}` in scratch. Project with
+   `--sheet-csv "$DOWNLOADED" --sheet-values "$VALUES_JSON"`; any row that
+   differs (after trailing empty cells and rows are trimmed) fails closed, so
+   a truncated or stale export is never ingested. An empty or non-target
+   first worksheet is a validation error, not permission to guess a different
+   tab.
    Only when the user selected a different tab or range, read it with the
    Sheets `get_values` connector, save the response as
    `{"values":[[...],...]}` without editing cells, and project with
