@@ -1020,11 +1020,23 @@ def test_observation_identity_survives_drive_snapshot_restore(tmp_path: Path) ->
     target_id = str(workspace.load_targets(targets)[0]["target_id"])
     fetched = tmp_path / "fetch.txt"
     fetched.write_text("baseline content\n")
+    run_id = "20261001T000000Z-deadbeef"
+    state = ws / "internal" / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    workspace._write_run_manifest(  # pyright: ignore[reportPrivateUsage]
+        state,
+        {
+            "schema": "wsum.run/1",
+            "run_id": run_id,
+            "closed": False,
+            "targets": {target_id: {"name": "Example", "outcome": None}},
+        },
+    )
     workspace.ingest_agent_fetch(
         ws,
         targets,
         target_id=target_id,
-        run_id="20261001T000000Z-deadbeef",
+        run_id=run_id,
         input_path=fetched,
         link_depth=0,
     )

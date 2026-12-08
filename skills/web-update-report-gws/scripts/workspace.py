@@ -38,6 +38,24 @@ _OBSERVATION_BINDINGS = (
     "pending_baseline_mtime_ns",
 )
 _MAX_OBSERVATION_BYTES = 1024
+_BASELINE_DIR = "baselines"
+_RUN_DIR = "runs"
+_RUN_SCHEMA = "wsum.run/1"
+_MAX_RUN_MANIFEST_BYTES = 4 * 1024 * 1024
+_OBSERVED_OUTCOMES = frozenset({"baseline_created", "unchanged", "review"})
+_UNOBSERVED_OUTCOMES = frozenset({
+    "error",
+    "fetch_incomplete",
+    "removed",
+    "snapshot_conflict",
+    "superseded",
+})
+_MAX_OUTCOME_REASON_CHARS = 500
+_FETCH_FIDELITIES = ("verbatim", "partial")
+_MAX_EVIDENCE_EXCERPTS = 20
+_MAX_EVIDENCE_CHARS = 2_000
+_COVERAGE_START = "<!-- wsum:coverage:start -->"
+_COVERAGE_END = "<!-- wsum:coverage:end -->"
 _REPORT_DIR = "report"
 _PENDING_RECOVERY_DIR = "recovery"
 _MAX_CSV_BYTES = 1024 * 1024
@@ -69,7 +87,9 @@ _MAX_AGENT_MANIFEST_ENTRIES = 500
 _MAX_AGENT_ERROR_CHARS = 500
 _HTTP_FORBIDDEN = 403
 _NAVIGATION_HASH_RE = re.compile(
-    r"^\[(?:a|area|link):(?:href|url):sha256:([a-f0-9]{64})\]$", re.MULTILINE
+    r"^\[(?:a|area|link):(?:href|url):sha256:([a-f0-9]{64})"
+    r"(?::text:sha256:[a-f0-9]{64})?\]$",
+    re.MULTILINE,
 )
 _PENDING_FIELDS = _PENDING_BASE_FIELDS | _PENDING_TEXT_FIELDS | {"interests"}
 _PENDING_FIELD_SETS = (
@@ -488,7 +508,7 @@ def _render_run_report(
     existing: bytes | None,
 ) -> str:
     marker_prefix = "<!-- wsum:target "
-    if marker_prefix in report:
+    if "<!-- wsum:" in report:
         raise WorkspaceError("report contains reserved marker")
     start_marker = f"{marker_prefix}{target_id}:start -->"
     end_marker = f"{marker_prefix}{target_id}:end -->"
@@ -783,6 +803,352 @@ def observation_status(
     return {"targets": targets}
 
 
+def _state_subdirectory(state: Path, name: str, *, create: bool) -> Path | None:
+    """Return a validated non-symlink state subdirectory, if present."""
+    path = state / name
+    if create:
+        return _ensure_directory(path, f"{name} directory", sync_parent=True)
+    info = _optional_lstat(path, f"{name} directory")
+    if info is None:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise WorkspaceError(f"{name} directory must be a non-symlink directory")
+    return path
+
+
+def _write_state_json(path: Path, value: object, description: str) -> None:
+    """Atomically and durably replace one small JSON state file."""
+    data = (json.dumps(value, sort_keys=True, ensure_ascii=False) + "\n").encode()
+    temporary = _write_temporary_file(path, data, description)
+    try:
+        temporary.replace(path)
+    except OSError as exc:
+        raise WorkspaceError(f"cannot persist {description}") from exc
+    finally:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+    try:
+        _fsync_directory(path.parent)
+    except OSError as exc:
+        raise WorkspaceError(f"cannot fsync {description} directory") from exc
+
+
+def _baseline_registered(state: Path, target_id: str) -> bool:
+    """Return whether the target is known to have an accepted baseline."""
+    directory = _state_subdirectory(state, _BASELINE_DIR, create=False)
+    if directory is None:
+        return False
+    info = _optional_lstat(directory / f"{target_id}.json", "baseline record")
+    if info is None:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise WorkspaceError("baseline record is unsafe")
+    return True
+
+
+def _register_baseline(state: Path, target_id: str) -> None:
+    """Durably record that the target has an accepted baseline snapshot.
+
+    Snapshots are never deleted by the core, so a registered target without
+    its snapshot means the workspace lost state; checks then fail closed
+    instead of silently creating a new first baseline.
+    """
+    if _baseline_registered(state, target_id):
+        return
+    directory = cast("Path", _state_subdirectory(state, _BASELINE_DIR, create=True))
+    _write_state_json(
+        directory / f"{target_id}.json", {"target_id": target_id}, "baseline record"
+    )
+
+
+def _require_baseline_integrity(state: Path, target_id: str, previous: Path) -> None:
+    """Adopt an existing snapshot or refuse a lost accepted baseline."""
+    if _read_snapshot(previous) is not None:
+        _register_baseline(state, target_id)
+    elif _baseline_registered(state, target_id):
+        raise WorkspaceError(
+            "accepted baseline snapshot is missing; restore the workspace "
+            "instead of creating a new first baseline"
+        )
+
+
+def _run_manifest_path(state: Path, run_id: str, *, create: bool) -> Path | None:
+    directory = _state_subdirectory(state, _RUN_DIR, create=create)
+    return None if directory is None else directory / f"{run_id}.json"
+
+
+def _validate_run_outcome(value: object) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise WorkspaceError("run manifest is invalid")
+    outcome = cast("dict[str, object]", value)
+    action = outcome.get("action")
+    if (
+        not set(outcome) <= {"action", "reason"}
+        or action not in _OBSERVED_OUTCOMES | _UNOBSERVED_OUTCOMES
+        or not all(isinstance(item, str) for item in outcome.values())
+    ):
+        raise WorkspaceError("run manifest is invalid")
+    return cast("dict[str, str]", outcome)
+
+
+def _read_run_manifest(state: Path, run_id: str) -> dict[str, Any] | None:
+    """Read the targets a run requested and their terminal outcomes."""
+    path = _run_manifest_path(state, run_id, create=False)
+    if path is None:
+        return None
+    info = _optional_lstat(path, "run manifest")
+    if info is None:
+        return None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or not 0 < info.st_size <= _MAX_RUN_MANIFEST_BYTES
+    ):
+        raise WorkspaceError("run manifest is unsafe")
+    try:
+        value = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise WorkspaceError("cannot read run manifest") from exc
+    if not isinstance(value, dict):
+        raise WorkspaceError("run manifest is invalid")
+    manifest = cast("dict[str, Any]", value)
+    targets = manifest.get("targets")
+    if (
+        set(manifest) != {"schema", "run_id", "closed", "targets"}
+        or manifest["schema"] != _RUN_SCHEMA
+        or manifest["run_id"] != run_id
+        or type(manifest["closed"]) is not bool
+        or not isinstance(targets, dict)
+    ):
+        raise WorkspaceError("run manifest is invalid")
+    for target_id, entry in cast("dict[str, object]", targets).items():
+        _validate_target_id(target_id)
+        if not isinstance(entry, dict) or set(cast("dict[str, object]", entry)) != {
+            "name",
+            "outcome",
+        }:
+            raise WorkspaceError("run manifest is invalid")
+        item = cast("dict[str, object]", entry)
+        if not isinstance(item["name"], str):
+            raise WorkspaceError("run manifest is invalid")
+        _validate_run_outcome(item["outcome"])
+    return manifest
+
+
+def _write_run_manifest(state: Path, manifest: Mapping[str, Any]) -> None:
+    path = cast("Path", _run_manifest_path(state, str(manifest["run_id"]), create=True))
+    _write_state_json(path, manifest, "run manifest")
+
+
+def _open_run_ids(state: Path) -> list[str]:
+    directory = _state_subdirectory(state, _RUN_DIR, create=False)
+    if directory is None:
+        return []
+    run_ids: list[str] = []
+    for entry in sorted(directory.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") and entry.name.endswith(".tmp"):
+            continue
+        if not entry.name.endswith(".json"):
+            raise WorkspaceError("unexpected run directory entry")
+        run_id = _validate_run_id(entry.name[:-5])
+        manifest = _read_run_manifest(state, run_id)
+        if manifest is not None and not manifest["closed"]:
+            run_ids.append(run_id)
+    return run_ids
+
+
+def _reconcile_open_runs(
+    state: Path, active_ids: set[str], rechecked_ids: set[str], run_id: str
+) -> None:
+    """Give earlier unfinished runs a terminal outcome for their open targets.
+
+    A target that this check observes again is ``superseded`` by the new run;
+    a target no longer active in the configuration is ``removed``.
+    """
+    for open_run_id in _open_run_ids(state):
+        manifest = cast("dict[str, Any]", _read_run_manifest(state, open_run_id))
+        changed = False
+        for target_id, entry in manifest["targets"].items():
+            if entry["outcome"] is not None:
+                continue
+            if target_id not in active_ids:
+                entry["outcome"] = {"action": "removed"}
+                changed = True
+            elif target_id in rechecked_ids:
+                entry["outcome"] = {
+                    "action": "superseded",
+                    "reason": f"observed by run {run_id}",
+                }
+                changed = True
+        if changed:
+            _write_run_manifest(state, manifest)
+
+
+def _run_target_entry(
+    state: Path, run_id: str, target_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return an open run manifest and its entry for one requested target."""
+    manifest = _read_run_manifest(state, run_id)
+    if manifest is None:
+        raise WorkspaceError("run has no manifest; use the run_id returned by check")
+    if manifest["closed"]:
+        raise WorkspaceError("run is already closed")
+    entry = manifest["targets"].get(target_id)
+    if entry is None:
+        raise WorkspaceError("target was not requested by this run")
+    return manifest, entry
+
+
+def _record_run_outcome(
+    state: Path,
+    run_id: str,
+    target_id: str,
+    action: str,
+    *,
+    reason: str | None = None,
+) -> None:
+    """Record a target's terminal outcome; an observation is never downgraded."""
+    manifest, entry = _run_target_entry(state, run_id, target_id)
+    current = entry["outcome"]
+    if (
+        current is not None
+        and current["action"] in _OBSERVED_OUTCOMES
+        and action not in _OBSERVED_OUTCOMES
+    ):
+        return
+    outcome: dict[str, str] = {"action": action}
+    if reason:
+        outcome["reason"] = reason[:_MAX_OUTCOME_REASON_CHARS]
+    entry["outcome"] = outcome
+    _write_run_manifest(state, manifest)
+
+
+def record_failure(
+    workspace: str | Path, *, run_id: str, target_id: str, reason: str
+) -> dict[str, object]:
+    """Record that the agent could not observe a target requested by a run."""
+    run_id = _validate_run_id(run_id)
+    target_id = _validate_target_id(target_id)
+    if not reason.strip():
+        raise WorkspaceError("a failure reason is required")
+    state = _state_dir(_workspace(workspace))
+    _record_run_outcome(state, run_id, target_id, "error", reason=reason.strip())
+    _, entry = _run_target_entry(state, run_id, target_id)
+    return {
+        "action": "recorded",
+        "run_id": run_id,
+        "target_id": target_id,
+        "outcome": entry["outcome"],
+    }
+
+
+def _coverage_section(not_observed: Sequence[Mapping[str, object]]) -> str:
+    lines = [
+        _COVERAGE_START,
+        "## Targets not observed in this run",
+        "",
+        (
+            "These targets were requested but not observed; this report does "
+            "not cover them."
+        ),
+        "",
+    ]
+    for item in not_observed:
+        detail = str(item["action"]).replace("_", " ")
+        if item.get("reason"):
+            detail += f": {' '.join(str(item['reason']).split())}"
+        lines.append(f"- {' '.join(str(item['name']).split())} ({detail})")
+    lines.append(_COVERAGE_END)
+    return "\n".join(lines)
+
+
+def _write_coverage(root: Path, run_id: str, section: str) -> str | None:
+    """Merge the coverage section into an existing run report, idempotently."""
+    destination = _report_path(_report_dir(root), run_id)
+    existing = _read_optional_report(destination)
+    if existing is None:
+        return None
+    current = existing.decode("utf-8")
+    start = current.find(_COVERAGE_START)
+    if start >= 0:
+        end = current.find(_COVERAGE_END, start)
+        if end < 0:
+            raise WorkspaceError("report contains invalid coverage section")
+        current = current[:start].rstrip() + current[end + len(_COVERAGE_END) :]
+    rendered = f"{current.rstrip()}\n\n{section}\n".encode()
+    if rendered != existing:
+        temporary = _write_temporary_file(destination, rendered, "report")
+        try:
+            temporary.replace(destination)
+        except OSError as exc:
+            raise WorkspaceError("cannot write report") from exc
+        finally:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+        try:
+            _fsync_directory(destination.parent)
+        except OSError as exc:
+            raise WorkspaceError("cannot fsync report directory") from exc
+        if _read_text_bytes(destination, "report") != rendered:
+            raise WorkspaceError("report read-back mismatch")
+    return str(destination)
+
+
+def close_run(workspace: str | Path, *, run_id: str) -> dict[str, object]:
+    """Close a run once every requested target has a terminal outcome.
+
+    A run is publishable only after this returns ``run_closed``. Targets that
+    were requested but not observed are listed in the run report, so a
+    report from an interrupted run never reads as complete coverage.
+    """
+    run_id = _validate_run_id(run_id)
+    root = _workspace(workspace)
+    state = _state_dir(root)
+    manifest = _read_run_manifest(state, run_id)
+    targets: dict[str, Any] = {} if manifest is None else manifest["targets"]
+    listing = _collect_pending_reviews(root, None)
+    pending = sorted(
+        str(review["target_id"])
+        for review in cast("list[dict[str, object]]", listing["reviews"])
+        if review.get("run_id") == run_id
+    )
+    missing = sorted(tid for tid, entry in targets.items() if entry["outcome"] is None)
+    blocked = len(cast("list[object]", listing.get("blocked", [])))
+    if missing or pending or blocked:
+        return {
+            "action": "run_incomplete",
+            "run_id": run_id,
+            "missing": missing,
+            "pending": pending,
+            "blocked": blocked,
+        }
+    not_observed = [
+        {"target_id": tid, "name": entry["name"], **entry["outcome"]}
+        for tid, entry in sorted(targets.items())
+        if entry["outcome"]["action"] in _UNOBSERVED_OUTCOMES
+    ]
+    report_path = (
+        _write_coverage(root, run_id, _coverage_section(not_observed))
+        if not_observed
+        else None
+    )
+    if report_path is None:
+        candidate = _report_dir(root) / f"{run_id}.md"
+        if _read_optional_report(_report_path(_report_dir(root), run_id)) is not None:
+            report_path = str(candidate)
+    if manifest is not None and not manifest["closed"]:
+        manifest["closed"] = True
+        _write_run_manifest(state, manifest)
+    return {
+        "action": "run_closed",
+        "run_id": run_id,
+        "not_observed": not_observed,
+        "report_path": report_path,
+    }
+
+
 def _fsync_snapshot_directory(path: Path) -> None:
     try:
         _fsync_directory(path)
@@ -824,6 +1190,7 @@ def _promote_snapshot(
     current_sha256 = None if current is None else hashlib.sha256(current).hexdigest()
     if current_sha256 == candidate_digest:
         _fsync_snapshot_directory(snapshots_dir)
+        _register_baseline(state, target_id)
         return {
             "action": "snapshot_promoted",
             "applied": True,
@@ -872,6 +1239,7 @@ def _promote_snapshot(
     durable_sha256 = None if durable is None else hashlib.sha256(durable).hexdigest()
     if durable_sha256 != candidate_digest:
         raise WorkspaceError("snapshot read-back mismatch")
+    _register_baseline(state, target_id)
     return {
         "action": "snapshot_promoted",
         "applied": True,
@@ -925,7 +1293,6 @@ def _monitor_target_from_source(
     *,
     link_depth: int = _DEFAULT_LINK_DEPTH,
     max_links: int = _MAX_LINKS,
-    link_evidence_incomplete: bool = False,
     agent_documents: Mapping[str, Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     """Run one target through the normal transaction flow from any safe source."""
@@ -935,6 +1302,7 @@ def _monitor_target_from_source(
         state / "snapshots", "snapshot directory", sync_parent=True
     )
     previous = snapshots / f"{target_id}.txt"
+    _require_baseline_integrity(state, target_id, previous)
     candidate_data: bytes | None = None
     with tempfile.TemporaryDirectory(prefix=".monitor-", dir=state) as staging:
         candidate = Path(staging) / "candidate.txt"
@@ -951,29 +1319,19 @@ def _monitor_target_from_source(
             or bool(getattr(link_collection, "omitted_hashes", ()))
             or bool(getattr(link_collection, "overflow_count", 0))
         )
-        if (
-            link_depth > 0
-            and result.get("status") == "changed"
-            and (has_links or link_evidence_incomplete)
-        ):
-            link_review: dict[str, object] = (
-                _follow_added_links(
-                    result,
-                    _read_snapshot(previous) or b"",
-                    source_url=str(target["url"]),
-                    link_depth=link_depth,
-                    max_links=max_links,
-                    agent_documents=agent_documents,
-                )
-                if has_links
-                else {"documents": [], "omitted": 0, "incomplete": False}
+        if link_depth > 0 and result.get("status") == "changed" and has_links:
+            link_review = _follow_added_links(
+                result,
+                _read_snapshot(previous) or b"",
+                source_url=str(target["url"]),
+                link_depth=link_depth,
+                max_links=max_links,
+                agent_documents=agent_documents,
             )
             missing = link_review.pop("missing", None)
             if missing:
                 # Nothing is recorded until the agent supplies every needed URL.
                 return {"action": "agent_links_required", "urls": missing}
-            if link_evidence_incomplete:
-                link_review["incomplete"] = True
             result["link_review"] = link_review
         if result.get("status") in {"baseline", "changed"}:
             candidate_data = _read_text_bytes(candidate, "candidate")
@@ -2085,6 +2443,12 @@ def check(
 
     state = _state_dir(root)
     run_id = _new_run_id()
+    active_ids = {
+        str(target["target_id"])
+        for target in configured_targets
+        if target["action"] != "skip_disabled"
+    }
+    _reconcile_open_runs(state, active_ids, active_ids - pending_ids, run_id)
     outcomes: list[dict[str, object]] = list(retained_reviews)
     for target in configured_targets:
         if str(target["target_id"]) in pending_ids:
@@ -2156,6 +2520,21 @@ def check(
                 "name": target["name"],
                 "error": str(exc),
             })
+    requested = {
+        str(item["target_id"]): {"name": str(item["name"]), "outcome": None}
+        for item in outcomes
+        if item.get("action") == "agent_fetch_required"
+    }
+    if requested:
+        _write_run_manifest(
+            state,
+            {
+                "schema": _RUN_SCHEMA,
+                "run_id": run_id,
+                "closed": False,
+                "targets": requested,
+            },
+        )
     return {"run_id": run_id, "targets": outcomes}
 
 
@@ -2172,8 +2551,16 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
     link_depth: int = _DEFAULT_LINK_DEPTH,
     max_links: int = _MAX_LINKS,
     linked_documents_path: str | Path | None = None,
+    fidelity: str = "verbatim",
 ) -> dict[str, object]:
     """Ingest content fetched by the main agent.
+
+    ``fidelity`` is the agent's declaration about the page text: ``verbatim``
+    for the complete source text, ``partial`` when the fetch tool summarized,
+    paraphrased, truncated, or quote-limited it. A partial page, or a
+    ``text/plain`` page without a complete link list while links are traversed,
+    is never an observation: nothing is recorded except the run outcome
+    ``fetch_incomplete``, so it cannot create a baseline or an ``unchanged``.
 
     With ``linked_documents_path`` (agent mode; use an empty JSON array on the
     first call), newly added linked documents are read from the agent's
@@ -2199,9 +2586,33 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
         if linked_documents_path is None
         else _read_agent_linked_documents(Path(linked_documents_path))
     )
+    if fidelity not in _FETCH_FIDELITIES:
+        raise WorkspaceError("fidelity must be verbatim or partial")
     state = _state_dir(root)
+    _run_target_entry(state, run_id, target_id)
     if _existing_pending_paths(state, target_id) is not None:
         raise WorkspaceError("target already has a pending review")
+    content_type_main = content_type.split(";", 1)[0].strip().lower()
+    incomplete_reason = (
+        "partial_fetch"
+        if fidelity == "partial"
+        else "links_missing"
+        if link_depth > 0
+        and links_path is None
+        and content_type_main in {"", "text/plain"}
+        else None
+    )
+    if incomplete_reason is not None:
+        _record_run_outcome(
+            state, run_id, target_id, "fetch_incomplete", reason=incomplete_reason
+        )
+        return {
+            "action": "fetch_incomplete",
+            "reason": incomplete_reason,
+            "run_id": run_id,
+            "target_id": target_id,
+            "name": target["name"],
+        }
     source_arguments = [
         "--input",
         str(input_path),
@@ -2212,12 +2623,6 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
     ]
     if links_path is not None:
         source_arguments.extend(["--navigation-links", str(links_path)])
-    content_type_main = content_type.split(";", 1)[0].strip().lower()
-    link_evidence_incomplete = (
-        link_depth > 0
-        and links_path is None
-        and content_type_main in {"", "text/plain"}
-    )
     result = _monitor_target_from_source(
         state,
         target,
@@ -2225,7 +2630,6 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
         source_arguments,
         link_depth=link_depth,
         max_links=max_links,
-        link_evidence_incomplete=link_evidence_incomplete,
         agent_documents=agent_documents,
     )
     if result.get("action") == "agent_links_required":
@@ -2237,8 +2641,9 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
             "link_depth": link_depth,
             "max_links": max_links,
         }
-    if result.get("action") in {"baseline_created", "unchanged", "review"}:
+    if result.get("action") in _OBSERVED_OUTCOMES:
         _try_record_observation(state, target_id, "last_checked_at")
+    _record_run_outcome(state, run_id, target_id, str(result["action"]))
     return result
 
 
@@ -3099,11 +3504,81 @@ def _finalize_from_receipt(
     return _archive_result(root, receipt)
 
 
+def _validate_evidence(value: object) -> list[str]:
+    """Validate the monitored-evidence excerpts a material decision quotes."""
+    if (
+        not isinstance(value, list)
+        or not 1 <= len(cast("list[object]", value)) <= _MAX_EVIDENCE_EXCERPTS
+    ):
+        raise WorkspaceError(
+            "material decisions require 1 to "
+            f"{_MAX_EVIDENCE_EXCERPTS} evidence excerpts"
+        )
+    excerpts: list[str] = []
+    for item in cast("list[object]", value):
+        if (
+            not isinstance(item, str)
+            or len(item) > _MAX_EVIDENCE_CHARS
+            or not any(character.isalnum() for character in item)
+        ):
+            raise WorkspaceError("evidence excerpts must be short non-blank text")
+        excerpts.append(item)
+    return excerpts
+
+
+def _evidence_text(text: str) -> str:
+    """Collapse whitespace and Markdown block-quote markers for matching."""
+    return " ".join(re.sub(r"(?m)^[ \t]*(?:>[ \t]?)+", "", text).split())
+
+
+def _retained_evidence(pending: Mapping[str, object]) -> str:
+    """Return the changed diff lines and linked-document text a review retained."""
+    parts = [
+        line[1:]
+        for line in str(pending["diff"]).splitlines()
+        if line[:1] in {"+", "-"} and not line.startswith(("+++", "---"))
+    ]
+    link_review = pending.get("link_review")
+    if isinstance(link_review, Mapping):
+        documents = cast("Mapping[str, object]", link_review)["documents"]
+        parts.extend(
+            str(document["text"])
+            for document in cast("list[Mapping[str, object]]", documents)
+            if "text" in document
+        )
+    return _evidence_text("\n".join(parts))
+
+
+def _check_report_evidence(
+    pending: Mapping[str, object], report: str, evidence: Sequence[str]
+) -> None:
+    """Bind a material report to its source URL and retained evidence."""
+    if str(pending["url"]) not in report:
+        raise WorkspaceError("material report must cite the monitored URL")
+    retained = _retained_evidence(pending)
+    quoted = _evidence_text(report)
+    for index, excerpt in enumerate(evidence, start=1):
+        normalized = _evidence_text(excerpt)
+        if normalized not in retained:
+            raise WorkspaceError(
+                f"evidence excerpt {index} is not in the retained diff or linked "
+                "documents"
+            )
+        if normalized not in quoted:
+            raise WorkspaceError(f"report must quote evidence excerpt {index}")
+
+
 def _validate_decision(
     payload: Mapping[str, object],
-) -> tuple[str, str, bool, str | None]:
-    """Validate a decision and return its target, revision, materiality, and report."""
-    unsupported = set(payload) - {"material", "report", "revision", "target_id"}
+) -> tuple[str, str, bool, str | None, list[str]]:
+    """Validate a decision; return target, revision, materiality, report, evidence."""
+    unsupported = set(payload) - {
+        "evidence",
+        "material",
+        "report",
+        "revision",
+        "target_id",
+    }
     if unsupported:
         raise WorkspaceError("decision contains unsupported fields")
     target_id = payload.get("target_id")
@@ -3117,12 +3592,16 @@ def _validate_decision(
         raise WorkspaceError("material must be a boolean")
 
     report: str | None = None
+    evidence: list[str] = []
     if material:
         report_value = payload.get("report")
         if not isinstance(report_value, str) or not report_value:
             raise WorkspaceError("material decisions require a non-empty report")
         report = report_value
-    return target_id, revision, material, report
+        evidence = _validate_evidence(payload.get("evidence"))
+    elif "evidence" in payload:
+        raise WorkspaceError("non-material decisions take no evidence")
+    return target_id, revision, material, report, evidence
 
 
 def _finalize_record_matches(
@@ -3169,7 +3648,7 @@ def finalize(
     With ``archive_evidence``, a material decision also commits a durable,
     digest-verified evidence bundle under ``internal/evidence/<ingestion-id>/``.
     """
-    target_id, revision, material, report = _validate_decision(payload)
+    target_id, revision, material, report, evidence = _validate_decision(payload)
 
     root = _workspace(workspace)
     state = _state_dir(root)
@@ -3212,6 +3691,8 @@ def finalize(
         raise WorkspaceError("decision revision does not match pending review")
     if pending["diff_truncated"] is True and not material:
         return {"action": "manual_review_required", "target_id": target_id}
+    if report is not None:
+        _check_report_evidence(pending, report, evidence)
 
     if archive_evidence and report is not None:
         return _prepare_archive(root, state, target_id, report, targets)
@@ -3301,6 +3782,24 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
 
+    ingest_parser.add_argument(
+        "--fidelity",
+        choices=_FETCH_FIDELITIES,
+        required=True,
+        help=(
+            "verbatim: the complete page text as published; partial: the fetch "
+            "tool summarized, paraphrased, truncated, or quote-limited it"
+        ),
+    )
+
+    failure_parser = subparsers.add_parser("record-failure")
+    failure_parser.add_argument("--run-id", required=True)
+    failure_parser.add_argument("--target-id", required=True)
+    failure_parser.add_argument("--reason", required=True)
+
+    close_parser = subparsers.add_parser("close-run")
+    close_parser.add_argument("--run-id", required=True)
+
     status_parser = subparsers.add_parser("status")
     status_parser.add_argument("--target-id")
 
@@ -3347,7 +3846,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 link_depth=args.link_depth,
                 max_links=args.max_links,
                 linked_documents_path=args.linked_documents,
+                fidelity=args.fidelity,
             )
+        elif args.command == "record-failure":
+            result = record_failure(
+                args.workspace,
+                run_id=args.run_id,
+                target_id=args.target_id,
+                reason=args.reason,
+            )
+        elif args.command == "close-run":
+            result = close_run(args.workspace, run_id=args.run_id)
         elif args.command == "status":
             result = observation_status(args.workspace, target_id=args.target_id)
         elif args.command == "pending":

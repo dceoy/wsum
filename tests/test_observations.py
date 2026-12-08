@@ -120,7 +120,7 @@ def test_baseline_promotion_and_changed_review_are_distinct(
         tmp_path,
         targets,
         target_id=target_id,
-        run_id=_RUN_ID,
+        run_id=_open_run(tmp_path, targets),
         input_path=fetched,
         link_depth=0,
     )
@@ -134,7 +134,7 @@ def test_baseline_promotion_and_changed_review_are_distinct(
         tmp_path,
         targets,
         target_id=target_id,
-        run_id=_RUN_ID,
+        run_id=_open_run(tmp_path, targets),
         input_path=fetched,
         link_depth=0,
     )
@@ -402,8 +402,9 @@ def test_ingest_conflict_does_not_record_success(
         tmp_path,
         targets,
         target_id=target_id,
-        run_id=_RUN_ID,
+        run_id=_open_run(tmp_path, targets),
         input_path=fetched,
+        link_depth=0,
     )
     assert result["action"] == "snapshot_conflict"
     assert workspace.observation_status(tmp_path)["targets"] == []
@@ -416,7 +417,7 @@ def _ingest(root: Path, targets: Path, target_id: str, text: str) -> dict[str, o
         root,
         targets,
         target_id=target_id,
-        run_id=_RUN_ID,
+        run_id=_open_run(root, targets),
         input_path=fetched,
         link_depth=0,
     )
@@ -529,7 +530,8 @@ def test_finalize_metadata_failure_preserves_core_result(
             "target_id": target_id,
             "revision": review["revision"],
             "material": True,
-            "report": "Changed content.\n",
+            "report": "Changed content at https://example.com/.\n\n> new\n",
+            "evidence": ["new"],
         },
         targets=targets,
         archive_evidence=archive,
@@ -560,7 +562,8 @@ def test_finalize_retry_preserves_prepared_timestamp(
         "target_id": target_id,
         "revision": review["revision"],
         "material": True,
-        "report": "Changed content.\n",
+        "report": "Changed content at https://example.com/.\n\n> new\n",
+        "evidence": ["new"],
     }
     original_report = workspace._write_report
 
@@ -752,3 +755,27 @@ def test_snapshot_identity_rejects_inexact_filesystem(
         ]
         is None
     )
+
+
+def _open_run(root: Path, targets: Path, run_id: str = _RUN_ID) -> str:
+    """Record a run manifest requesting every active target, as check would.
+
+    Returns:
+        The run ID, for passing straight to ``ingest_agent_fetch``.
+    """
+    state = root / "internal" / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    workspace._write_run_manifest(
+        state,
+        {
+            "schema": "wsum.run/1",
+            "run_id": run_id,
+            "closed": False,
+            "targets": {
+                str(target["target_id"]): {"name": str(target["name"]), "outcome": None}
+                for target in workspace.load_targets(targets)
+                if target["action"] != "skip_disabled"
+            },
+        },
+    )
+    return run_id

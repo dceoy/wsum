@@ -52,8 +52,10 @@ _USER_AGENT = f"wsum/{_VERSION}"
 _MAX_NAVIGATION_LINKS_FILE_BYTES = 512 * 1024
 _MAX_NAVIGATION_LINKS = 500
 _NAVIGATION_LINK_MARKER_RE = re.compile(
-    r"^\[(?:a|area):href:sha256:([a-f0-9]{64})\]$", re.MULTILINE
+    r"^\[(?:a|area):href:sha256:([a-f0-9]{64})(?::text:sha256:([a-f0-9]{64}))?\]$",
+    re.MULTILINE,
 )
+_MAX_NAVIGATION_LABEL_CHARS = 1_000
 _DEFAULT_MAX_PDF_DECOMPRESSED_BYTES = 20 * 1024 * 1024
 _DEFAULT_MAX_PDF_EXTRACTED_CHARS = 10 * 1024 * 1024
 _DEFAULT_MAX_PDF_PAGES = 1_000
@@ -569,8 +571,36 @@ def _canonical_navigation_url(value: object) -> str:
     return destination
 
 
-def _read_navigation_links(path: Path | None) -> list[str]:
-    """Read a bounded JSON array of absolute HTTP(S) navigation URLs."""
+def _navigation_entry(item: object) -> tuple[str, str | None]:
+    """Validate one manifest entry: a URL string or a ``{url, text}`` object."""
+    if not isinstance(item, dict):
+        return _canonical_navigation_url(item), None
+    entry = cast("dict[str, object]", item)
+    label = entry.get("text")
+    if set(entry) != {"url", "text"} or not isinstance(label, str):
+        raise MonitorError("--navigation-links contains an invalid entry")
+    normalized = " ".join(label.split())
+    if len(normalized) > _MAX_NAVIGATION_LABEL_CHARS:
+        raise MonitorError("--navigation-links contains an oversized label")
+    return _canonical_navigation_url(entry["url"]), normalized or None
+
+
+def _read_navigation_links(path: Path | None) -> list[str]:  # pyright: ignore[reportUnusedFunction]
+    """Read the distinct navigation URLs of a link manifest in order."""
+    destinations: list[str] = []
+    for destination, _label in _read_navigation_entries(path):
+        if destination not in destinations:
+            destinations.append(destination)
+    return destinations
+
+
+def _read_navigation_entries(path: Path | None) -> list[tuple[str, str | None]]:
+    """Read a bounded JSON array of navigation URLs with optional link labels.
+
+    Each entry is an absolute HTTP(S) URL or ``{"url": ..., "text": ...}``.
+    A label binds the destination to the visible link text, so swapping the
+    destinations of two labelled links is a change, not a reordering.
+    """
     if path is None:
         return []
     raw = _read_regular_file_limited(
@@ -586,31 +616,47 @@ def _read_navigation_links(path: Path | None) -> list[str]:
     if len(items) > _MAX_NAVIGATION_LINKS:
         raise MonitorError("--navigation-links must contain at most 500 URLs")
 
-    destinations: list[str] = []
-    seen: set[str] = set()
+    entries: list[tuple[str, str | None]] = []
+    seen: set[tuple[str, str | None]] = set()
     for item in items:
-        destination = _canonical_navigation_url(item)
-        if destination not in seen:
-            seen.add(destination)
-            destinations.append(destination)
-    return destinations
+        entry = _navigation_entry(item)
+        if entry not in seen:
+            seen.add(entry)
+            entries.append(entry)
+    return entries
+
+
+def _navigation_identity(destination: str, label: str | None) -> tuple[str, str | None]:
+    """Return the destination digest and optional link-text digest."""
+    digest = hashlib.sha256(destination.encode("utf-8")).hexdigest()
+    if label is None:
+        return digest, None
+    return digest, hashlib.sha256(label.encode("utf-8")).hexdigest()
 
 
 def _include_navigation_links(
     text: str, links: LinkCollection, path: Path | None
 ) -> str:
     """Add externally extracted navigation URLs to normalized text and links."""
-    navigation_links = _read_navigation_links(path)
+    navigation_links = _read_navigation_entries(path)
     if not navigation_links:
         return text
-    existing_hashes = set(_NAVIGATION_LINK_MARKER_RE.findall(text))
+    existing = {
+        (match.group(1), match.group(2))
+        for match in _NAVIGATION_LINK_MARKER_RE.finditer(text)
+    }
     markers: list[str] = []
-    for destination in navigation_links:
+    for destination, label in navigation_links:
         _collect_link(links, destination)
-        digest = hashlib.sha256(destination.encode("utf-8")).hexdigest()
-        if digest not in existing_hashes:
-            markers.append(f"[a:href:sha256:{digest}]")
-            existing_hashes.add(digest)
+        identity = _navigation_identity(destination, label)
+        if identity not in existing:
+            digest, label_digest = identity
+            markers.append(
+                f"[a:href:sha256:{digest}]"
+                if label_digest is None
+                else f"[a:href:sha256:{digest}:text:sha256:{label_digest}]"
+            )
+            existing.add(identity)
     if not markers:
         return text
     return _normalize_whitespace(f"{text}\n" + "\n".join(markers))
@@ -625,13 +671,13 @@ def _navigation_comparison_view(
         return text, text, frozenset(), (), False
 
     body = _normalize_whitespace(_NAVIGATION_LINK_MARKER_RE.sub("", text))
-    identities = frozenset(match.group(1) for match in matches)
-    markers = [f"[a:href:sha256:{identity}]" for identity in sorted(identities)]
+    identities = frozenset(match.group(0) for match in matches)
+    markers = sorted(identities)
     comparison_text = _normalize_whitespace(f"{body}\n" + "\n".join(markers))
     placements = tuple(
         sorted(
             (
-                match.group(1),
+                match.group(0),
                 len(_NAVIGATION_LINK_MARKER_RE.sub("", text[: match.start()]).split()),
             )
             for match in matches

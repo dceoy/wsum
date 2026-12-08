@@ -145,18 +145,26 @@ files, and records them with core `ingest`; newly added links come back as
 
 - Web fetch reaches only hosts its own policy allows. `raw.githubusercontent.com`,
   `pypi.org` and `github.com` worked; `docs.python.org`, `w3.org`, `arxiv.org`
-  and `example.com` failed with a lookup error. A refused fetch is a target
-  error and leaves the baseline unchanged.
+  and `example.com` failed with a lookup error. A refused fetch leaves the
+  baseline unchanged and is recorded with `workspace.py record-failure`.
 - Fetch text is model-mediated and not reliably verbatim. A 96-character
   plain-text page came back verbatim, but the same page at 205 characters
   came back as a summary (the fetcher cited quote limits for sources that are
   not pre-approved), HTML is converted to Markdown, and a large page was
-  truncated. Snapshots compare fetch output, not source bytes, so a
-  summarized or truncated read must be flagged in the review and the report.
-  In the live run the change was still detected and reported, with the
-  summary noted under limitations.
+  truncated. Snapshots compare fetch output, not source bytes. That live run
+  predates the fidelity gate and reported the change with the summary noted
+  under limitations; the skills now ingest such a read with
+  `--fidelity partial`, which records `fetch_incomplete` and never a baseline
+  or `unchanged`.
 - Web fetch caches a URL for about 15 minutes, so a change made within that
   window is seen on a later run, not the current one.
+
+**Covered by tests, not yet run live:** the `--fidelity` gate, labelled link
+lists, the baseline registry (a lost snapshot fails closed instead of
+re-baselining), run manifests with `record-failure` and `close-run` (a run
+publishes only when every requested target has an outcome, and its report
+lists targets it did not observe), and evidence-bound material decisions (the
+report must cite the monitored URL and quote excerpts from the retained diff).
 
 **Not verified:** the environment's network-policy name (the lookup was not
 completed), scheduled Routines and unattended runs, Drive CSV and Drive
