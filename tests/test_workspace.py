@@ -489,11 +489,18 @@ def test_finalize_report_failure_can_be_retried(
     with pytest.raises(WorkspaceError, match="cannot write report"):
         finalize(tmp_path, decision)
 
-    # The report is written before the baseline advances.
-    assert snapshot.read_text() == "old\n"
+    # The accepted decision was recorded before the baseline advanced, so
+    # only that exact decision can complete it.
+    assert snapshot.read_text() == "new\n"
     assert metadata.exists()
     assert candidate.exists()
-    assert not (tmp_path / "output" / "report").exists()
+    assert not (tmp_path / "output" / "report" / f"{_RUN_ID}.md").exists()
+    with pytest.raises(WorkspaceError, match="does not match the accepted decision"):
+        finalize(tmp_path, {**decision, "report": "https://example.com/ > new"})
+    with pytest.raises(WorkspaceError, match="does not match the accepted decision"):
+        finalize(
+            tmp_path, {"target_id": "example", "revision": "a" * 32, "material": False}
+        )
 
     result = finalize(tmp_path, decision)
 
@@ -4659,59 +4666,6 @@ def test_finalize_rejects_pending_target_id_mismatch(
     )
     decision = {"target_id": "example", "revision": _REVISION, "material": False}
     with pytest.raises(WorkspaceError, match="pending decision target does not match"):
-        workspace.finalize(root, decision)
-
-
-def test_finalize_checks_report_path_after_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path
-    state = root / "internal" / "state"
-    state.mkdir(parents=True)
-    pending = {
-        "target_id": "example",
-        "revision": _REVISION,
-        "run_id": _RUN_ID,
-        "expected_sha256": None,
-        "candidate_sha256": "b" * 64,
-        "diff_truncated": False,
-        "url": "https://example.com/",
-        "diff": "+material update",
-    }
-    monkeypatch.setattr(workspace, "_read_pending", lambda *_args: pending)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    monkeypatch.setattr(
-        workspace,
-        "_check_report_evidence",
-        lambda *_args, **_kwargs: None,  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    )
-    candidate = state / "pending" / "example" / "candidate.txt"
-    candidate.parent.mkdir(parents=True)
-    candidate.write_bytes(b"material update\n")
-    monkeypatch.setattr(
-        workspace,
-        "_promote_snapshot",
-        lambda *_args, **_kwargs: {"action": "snapshot_promoted"},  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    )
-    monkeypatch.setattr(
-        workspace,
-        "_write_report",
-        lambda *_args: root / "output" / "report" / "actual.md",  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    )
-    monkeypatch.setattr(workspace, "_write_recovery_record", lambda *_args: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    monkeypatch.setattr(workspace, "_complete_cleanup_record", lambda *_args: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    monkeypatch.setattr(
-        workspace,
-        "_finalized_result",
-        lambda *_args: {"action": "finalized", "report_path": "wrong"},  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    )
-    decision = {
-        "target_id": "example",
-        "revision": _REVISION,
-        "material": True,
-        "report": "material update https://example.com/",
-        "evidence": ["material update"],
-    }
-    with pytest.raises(WorkspaceError, match="finalized report path mismatch"):
         workspace.finalize(root, decision)
 
 

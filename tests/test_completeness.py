@@ -1532,6 +1532,66 @@ def test_swapped_prices_on_a_large_page_stay_visible_and_quotable() -> None:
     _evidence(["Widget $7", "Removed: Widget $5", "Gadget $5"], new, old, diff)
 
 
+@pytest.mark.parametrize("filler", [0, 3000])
+def test_price_swap_inside_long_shared_boilerplate_is_quotable(filler: int) -> None:
+    boilerplate = " ".join(f"term{index}" for index in range(400))
+    rows = [f"row {index}" for index in range(filler)]
+
+    def page(first: str, second: str) -> str:
+        sections = [
+            "Widget",
+            boilerplate,
+            first,
+            boilerplate,
+            *rows,
+            "Gadget",
+            boilerplate,
+            second,
+            boilerplate,
+            *rows,
+        ]
+        return "\n".join(sections) + "\n"
+
+    old, new = page("$5", "$7"), page("$7", "$5")
+    assert len(boilerplate) > workspace._MAX_EVIDENCE_CHARS
+    _evidence(["$7", "Removed: $7"], new, old)
+    with pytest.raises(WorkspaceError, match="is not added text"):
+        _evidence(["$9"], new, old)
+
+
+def test_report_and_linked_text_never_match_inside_a_longer_number() -> None:
+    with pytest.raises(WorkspaceError, match="must quote evidence excerpt 1"):
+        workspace._check_report_evidence(
+            {"url": _A, "diff": ""},
+            f"{_A}\n\n> Fee $50\n",
+            ["Fee $5"],
+            candidate=b"Fee $5\n",
+            baseline=b"Fee $4\n",
+        )
+    pending = {
+        "url": _A,
+        "diff": "",
+        "link_review": {
+            "documents": [{"url": _B, "text": "Fee $50", "fidelity": "verbatim"}]
+        },
+    }
+    with pytest.raises(WorkspaceError, match="is not added text"):
+        workspace._check_report_evidence(
+            pending,
+            f"{_A}\n\n> Fee $5\n",
+            ["Fee $5"],
+            candidate=b"Body\n",
+            baseline=b"Body\n",
+        )
+    workspace._check_report_evidence(
+        pending,
+        f"{_A}\n\n> Fee $50\n",
+        ["Fee $50"],
+        candidate=b"Body\n",
+        baseline=b"Body\n",
+    )
+
+
 def test_adjacent_reordered_lines_are_listed_without_context() -> None:
     diff = monitor.line_set_diff(["b", "a", "c"], ["a", "b", "c"])
     assert diff.endswith("@@\n-a\n+b\n-b\n+a")
@@ -1551,7 +1611,12 @@ def test_bounded_line_set_keeps_both_sides_of_a_replacement() -> None:
     _evidence(["new price 2999", "Removed: old price 2999"], new, old, diff)
 
 
-def test_interrupted_finalization_of_an_omitted_diff_resumes(
+def _interrupt(*_args: object) -> NoReturn:
+    message = "interrupted"
+    raise WorkspaceError(message)
+
+
+def test_interrupted_finalization_completes_only_the_accepted_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, target_id, revision = _restore_omitted_review(tmp_path)
@@ -1562,41 +1627,232 @@ def test_interrupted_finalization_of_an_omitted_diff_resumes(
         "report": f"## Alpha\n\n{_A}\n\n> Updated 2 May\n",
         "evidence": ["Updated 2 May"],
     }
-    original = workspace._finalize_cleanup_record
-
-    def fail(*_args: object) -> NoReturn:
-        message = "interrupted after promotion"
-        raise WorkspaceError(message)
-
-    monkeypatch.setattr(workspace, "_finalize_cleanup_record", fail)
+    write_report = workspace._write_report
+    monkeypatch.setattr(workspace, "_write_report", _interrupt)
     with pytest.raises(WorkspaceError, match="interrupted"):
         finalize(tmp_path, decision)
     snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
     assert "Updated 2 May" in snapshot.read_text()
-    monkeypatch.setattr(workspace, "_finalize_cleanup_record", original)
-    # A different report after promotion cannot reuse the written section.
-    with pytest.raises(WorkspaceError, match="can no longer be verified"):
-        finalize(tmp_path, {**decision, "report": f"{_A}\n\n> Updated 2 May\n"})
+    monkeypatch.setattr(workspace, "_write_report", write_report)
+    for other in (
+        {**decision, "report": f"{_A}\n\n> Updated 2 May\n"},
+        {"target_id": target_id, "revision": revision, "material": False},
+    ):
+        with pytest.raises(WorkspaceError, match="does not match the accepted"):
+            finalize(tmp_path, other)
+    with pytest.raises(WorkspaceError, match="archival cannot be adopted"):
+        finalize(tmp_path, decision, archive_evidence=True)
     assert finalize(tmp_path, decision)["action"] == "finalized"
 
 
-def test_promoted_omitted_review_without_a_report_fails_closed(
+def _limit_review(tmp_path: Path, old: str, new: str) -> tuple[str, str, str]:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    run_id = _check(tmp_path, targets)
+    _ingest(tmp_path, targets, target_id, run_id, old)
+    close_run(tmp_path, run_id=run_id)
+    run_id = _check(tmp_path, targets)
+    review = _ingest(tmp_path, targets, target_id, run_id, new)
+    return target_id, run_id, str(review["revision"])
+
+
+def _report_text(tmp_path: Path, run_id: str) -> str:
+    return (tmp_path / "output" / "report" / f"{run_id}.md").read_text()
+
+
+def test_discarded_target_completes_its_accepted_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    report = f"## Alpha\n\n{_A}\n\n> Limit 5\n"
+    decision = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": True,
+        "report": report,
+        "evidence": ["Limit 5"],
+    }
+    write_report = workspace._write_report
+    monkeypatch.setattr(workspace, "_write_report", _interrupt)
+    with pytest.raises(WorkspaceError, match="interrupted"):
+        finalize(tmp_path, decision)
+    monkeypatch.setattr(workspace, "_write_report", write_report)
+    with pytest.raises(WorkspaceError, match="accepted decision was completed"):
+        workspace.discard_pending(tmp_path, target_id)
+    assert "> Limit 5" in _report_text(tmp_path, run_id)
+    assert not workspace.pending_reviews(tmp_path)["reviews"]
+
+
+def test_disabled_target_keeps_its_accepted_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    decision = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": True,
+        "report": f"## Alpha\n\n{_A}\n\n> Limit 5\n",
+        "evidence": ["Limit 5"],
+    }
+    monkeypatch.setattr(workspace, "_write_report", _interrupt)
+    with pytest.raises(WorkspaceError, match="interrupted"):
+        finalize(tmp_path, decision)
+    monkeypatch.undo()
+    targets = _targets(tmp_path, f"Alpha,{_A},false\n")
+    check(tmp_path, targets, agent_fetch=True)
+    # The decision was completed, never dropped, so the closed run reports it.
+    assert "> Limit 5" in _report_text(tmp_path, run_id)
+    snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
+    assert snapshot.read_text() == "Limit 5\n"
+    assert workspace._read_run_manifest(_state(tmp_path), run_id) is None
+
+
+def test_moved_baseline_withdraws_an_accepted_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    decision = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": True,
+        "report": f"## Alpha\n\n{_A}\n\n> Limit 5\n",
+        "evidence": ["Limit 5"],
+    }
+    monkeypatch.setattr(workspace, "_write_report", _interrupt)
+    with pytest.raises(WorkspaceError, match="interrupted"):
+        finalize(tmp_path, decision)
+    monkeypatch.undo()
+    # A concurrent writer moves the baseline before the decision completes.
+    (_state(tmp_path) / "snapshots" / f"{target_id}.txt").write_text("Limit 6\n")
+    assert finalize(tmp_path, decision)["action"] == "snapshot_conflict"
+    assert workspace._read_recovery_record(_state(tmp_path), target_id) is None
+    assert not (tmp_path / "output" / "report" / f"{run_id}.md").exists()
+    assert workspace.discard_pending(tmp_path, target_id)["action"] == "discarded"
+
+
+@pytest.mark.parametrize("resolve", ["finalize", "discard"])
+def test_section_an_earlier_version_left_unpromoted_is_retracted(
+    tmp_path: Path, resolve: str
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    # An earlier version wrote the section, then stopped before promoting.
+    workspace._write_report(tmp_path, run_id, "other", "Other section")
+    workspace._write_report(tmp_path, run_id, target_id, f"{_A}\n\n> Limit 5\n")
+    if resolve == "finalize":
+        decision = {"target_id": target_id, "revision": revision, "material": False}
+        assert finalize(tmp_path, decision)["action"] == "finalized"
+    else:
+        workspace.discard_pending(tmp_path, target_id)
+    text = _report_text(tmp_path, run_id)
+    assert "Limit 5" not in text
+    assert "Other section" in text
+
+
+def test_section_an_earlier_version_committed_completes_only_itself(
+    tmp_path: Path,
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    report = f"{_A}\n\n> Limit 5\n"
+    # An earlier version wrote the section and promoted, then stopped.
+    workspace._write_report(tmp_path, run_id, target_id, report)
+    (_state(tmp_path) / "snapshots" / f"{target_id}.txt").write_text("Limit 5\n")
+    decision = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": True,
+        "report": report,
+        "evidence": ["Limit 5"],
+    }
+    for other in (
+        {"target_id": target_id, "revision": revision, "material": False},
+        {**decision, "report": f"{_A}\n\n> Limit 5 now\n"},
+    ):
+        with pytest.raises(WorkspaceError, match="already written"):
+            finalize(tmp_path, other)
+    assert finalize(tmp_path, decision)["action"] == "finalized"
+    assert "> Limit 5" in _report_text(tmp_path, run_id)
+
+
+def test_discard_keeps_a_section_an_earlier_version_committed(
+    tmp_path: Path,
+) -> None:
+    target_id, run_id, _ = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    workspace._write_report(tmp_path, run_id, target_id, f"{_A}\n\n> Limit 5\n")
+    (_state(tmp_path) / "snapshots" / f"{target_id}.txt").write_text("Limit 5\n")
+    workspace.discard_pending(tmp_path, target_id)
+    assert "> Limit 5" in _report_text(tmp_path, run_id)
+
+
+def test_report_section_removal_is_bounded_to_valid_sections(tmp_path: Path) -> None:
+    run_id = "20260101T000000Z-" + "a" * 8
+    workspace._write_report(tmp_path, run_id, "other", "Other section")
+    before = _report_text(tmp_path, run_id)
+    workspace._remove_report_section(tmp_path, run_id, "alpha")
+    assert _report_text(tmp_path, run_id) == before
+    report = tmp_path / "output" / "report" / f"{run_id}.md"
+    report.write_text(before + "<!-- wsum:target alpha:start -->\nOpen\n")
+    with pytest.raises(WorkspaceError, match="invalid managed section"):
+        workspace._remove_report_section(tmp_path, run_id, "alpha")
+
+
+def test_accepted_decision_record_is_validated(tmp_path: Path) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    state = _state(tmp_path)
+    record = workspace._decision_record(target_id, revision, None, run_id)
+    with pytest.raises(WorkspaceError, match="recovery record is invalid"):
+        workspace._write_recovery_record(state, {**record, "report": ""})
+    other = workspace._decision_record(target_id, "b" * 32, None, run_id)
+    with pytest.raises(WorkspaceError, match="records conflict"):
+        workspace._complete_decision(tmp_path, state, other)
+
+
+def test_promoted_omitted_review_is_verified_against_the_candidate(
     tmp_path: Path,
 ) -> None:
     _, target_id, revision = _restore_omitted_review(tmp_path)
     state = _state(tmp_path)
     candidate = workspace._candidate_path(state, target_id)
+    # An earlier version promoted, then stopped before writing the report.
     (state / "snapshots" / f"{target_id}.txt").write_bytes(candidate.read_bytes())
     decision = {
         "target_id": target_id,
         "revision": revision,
         "material": True,
-        "report": f"{_A}\n\n> Updated 2 May\n",
-        "evidence": ["Updated 2 May"],
+        "report": f"{_A}\n\n> Updated 2 May\n\n> Removed: Updated 1 May\n",
+        "evidence": ["Updated 2 May", "Removed: Updated 1 May"],
     }
-    with pytest.raises(WorkspaceError, match="can no longer be verified"):
-        finalize(tmp_path, decision)
-    assert workspace.pending_reviews(tmp_path)["reviews"]
+    for excerpt, side in (
+        ("Updated 3 May", "added"),
+        ("Removed: Limit is 5", "removed"),
+    ):
+        with pytest.raises(WorkspaceError, match=f"is not {side} text"):
+            finalize(tmp_path, {**decision, "evidence": [excerpt]})
+    assert finalize(tmp_path, decision)["action"] == "finalized"
+
+
+def test_promoted_review_keeps_unchanged_text_out_of_evidence(
+    tmp_path: Path,
+) -> None:
+    target_id, _, revision = _limit_review(
+        tmp_path, "Limit is 5; reviewed May\n", "Limit is 5; reviewed June\n"
+    )
+    snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
+    snapshot.write_text("Limit is 5; reviewed June\n")
+    decision = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": True,
+        "report": f"{_A}\n\n> Limit is 5\n\n> Removed: Limit is 5\n",
+    }
+    for excerpt in ("Limit is 5", "Removed: Limit is 5"):
+        with pytest.raises(WorkspaceError, match=r"is not (added|removed) text"):
+            finalize(tmp_path, {**decision, "evidence": [excerpt]})
+    accepted = {
+        **decision,
+        "report": f"{_A}\n\n> reviewed June\n\n> Removed: reviewed May\n",
+        "evidence": ["reviewed June", "Removed: reviewed May"],
+    }
+    assert finalize(tmp_path, accepted)["action"] == "finalized"
 
 
 def test_promoted_review_without_a_section_falls_back_to_its_diff(
@@ -1642,8 +1898,9 @@ def test_baseline_moved_during_finalization_is_a_conflict(
     }
 
 
+@pytest.mark.parametrize("body", ["Body", "Body 2"])
 def test_numbered_text_scheme_baseline_upgrades_without_a_review(
-    tmp_path: Path,
+    tmp_path: Path, body: str
 ) -> None:
     targets = _targets(tmp_path, f"Alpha,{_A},true\n")
     target_id = _ids(targets)[_A]
@@ -1677,11 +1934,14 @@ def test_numbered_text_scheme_baseline_upgrades_without_a_review(
         encoding="utf-8",
     )
     run_id = _check(tmp_path, targets)
-    upgraded = _ingest(tmp_path, targets, target_id, run_id, "Body\n", links=links)
-    assert upgraded["action"] == "unchanged"
-    assert ":text:" not in snapshot.read_text()
-
-
-def test_navigation_texts_without_markers_match_exactly() -> None:
-    assert monitor._navigation_texts_match("Body", "Body")
-    assert not monitor._navigation_texts_match("Body", "Other")
+    result = _ingest(tmp_path, targets, target_id, run_id, f"{body}\n", links=links)
+    if body == "Body":
+        assert result["action"] == "unchanged"
+        assert ":text:" not in snapshot.read_text()
+    else:
+        # Only the body changed: the diff shows no link edit.
+        assert result["action"] == "review"
+        diff = str(result["diff"])
+        assert "+Body 2" in diff
+        changed = [line for line in diff.splitlines() if line[:1] in {"+", "-"}]
+        assert not [line for line in changed if "[a:href" in line]

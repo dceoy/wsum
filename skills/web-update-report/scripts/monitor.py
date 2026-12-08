@@ -2621,10 +2621,26 @@ def _strip_navigation_labels(text: str) -> str:
     return "\n".join(lines)
 
 
-def _navigation_texts_match(current: str, previous: str) -> bool:
-    """Return whether two texts are equal up to incidental marker placement."""
-    pair = _navigation_comparison_pair(current, previous)
-    return current == previous if pair is None else pair[0] == pair[1]
+def _closest_text_rendering(renderings: Sequence[str], previous: str) -> str:
+    """Pick the earlier-scheme rendering whose link markers match the baseline.
+
+    The renderings differ only in their markers, so the one matching an
+    unchanged page is chosen, and a body edit never shows the other scheme's
+    labels as link edits. Ties keep the first (bare) rendering.
+    """
+
+    def markers(text: str) -> Counter[str]:
+        return Counter(
+            match.group(0) for match in _NAVIGATION_LINK_MARKER_RE.finditer(text)
+        )
+
+    baseline = markers(previous)
+
+    def distance(rendering: str) -> int:
+        current = markers(rendering)
+        return (baseline - current).total() + (current - baseline).total()
+
+    return min(renderings, key=distance)
 
 
 def compare_text(
@@ -2670,14 +2686,7 @@ def compare_text(
         and (bool(text_scheme_currents) or not text_scheme)
     )
     if label_upgrade and text_scheme:
-        comparison_current = next(
-            (
-                rendering
-                for rendering in text_scheme_currents
-                if _navigation_texts_match(rendering, previous)
-            ),
-            text_scheme_currents[0],
-        )
+        comparison_current = _closest_text_rendering(text_scheme_currents, previous)
     elif label_upgrade:
         comparison_current = _strip_navigation_labels(current)
         comparison_previous = _strip_navigation_labels(previous)
