@@ -679,6 +679,7 @@ def test_linked_document_text_counts_as_evidence() -> None:
                     "source_url": _B,
                     "text": "Release   notes\nfor v2",
                     "truncated": False,
+                    "fidelity": "verbatim",
                 },
             ],
             "omitted": 0,
@@ -748,7 +749,7 @@ def test_unlabelled_baseline_upgrades_without_a_review(tmp_path: Path) -> None:
         links=["https://a.example/current", "https://a.example/archive"],
     )
     snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
-    assert ":text:" not in snapshot.read_text()
+    assert ":label:" not in snapshot.read_text()
 
     run_id = _check(tmp_path, targets)
     upgraded = _ingest(
@@ -760,7 +761,7 @@ def test_unlabelled_baseline_upgrades_without_a_review(tmp_path: Path) -> None:
         links=_labelled("Current release", "Archived release"),
     )
     assert upgraded["action"] == "unchanged"
-    assert ":text:" in snapshot.read_text()
+    assert ":label:" in snapshot.read_text()
 
     run_id = _check(tmp_path, targets)
     swapped = _ingest(
@@ -775,13 +776,13 @@ def test_unlabelled_baseline_upgrades_without_a_review(tmp_path: Path) -> None:
 
 
 def test_change_against_unlabelled_baseline_diffs_without_label_noise() -> None:
-    current = "Body two\n[a:href:sha256:" + "a" * 64 + ":text:sha256:" + "b" * 64 + "]"
+    current = "Body two\n[a:href:sha256:" + "a" * 64 + ":label:sha256:" + "b" * 64 + "]"
     previous = "Body one\n[a:href:sha256:" + "a" * 64 + "]"
     result = monitor.compare_text(
         current, previous, max_diff_lines=50, compare_navigation_markers=True
     )
     assert result["status"] == "changed"
-    assert ":text:" not in str(result["diff"])
+    assert ":label:" not in str(result["diff"])
     assert "baseline_upgrade" not in result
 
 
@@ -861,7 +862,8 @@ def test_close_run_marks_a_legacy_report_as_unrecorded(tmp_path: Path) -> None:
     assert result["coverage"] == "unrecorded"
     assert "## Run coverage not recorded" in report.read_text()
     again = close_run(tmp_path, run_id="20261001T000000Z-deadbeef")
-    assert again["coverage"] == "recorded"
+    assert again["coverage"] == "unrecorded"
+    assert report.read_text().count("## Run coverage not recorded") == 1
 
 
 def test_all_observed_coverage_is_stated() -> None:
@@ -956,7 +958,7 @@ def test_lost_legacy_baseline_with_an_observation_fails_closed(tmp_path: Path) -
         _ingest(tmp_path, targets, target_id, run_id, "Limit is 5.\n")
 
 
-def test_change_with_an_omitted_diff_can_be_finalized(tmp_path: Path) -> None:
+def test_localized_change_on_a_long_page_can_be_finalized(tmp_path: Path) -> None:
     targets = _targets(tmp_path, f"Alpha,{_A},true\n")
     target_id = _ids(targets)[_A]
     old = "".join(f"row {index}\n" for index in range(2001))
@@ -966,8 +968,10 @@ def test_change_with_an_omitted_diff_can_be_finalized(tmp_path: Path) -> None:
     run_id = _check(tmp_path, targets)
     review = _ingest(tmp_path, targets, target_id, run_id, old + "Limit is 5.\n")
     assert review["action"] == "review"
-    assert "diff omitted" in str(
-        workspace._read_pending(_state(tmp_path), target_id)["diff"]
+    assert review["diff_truncated"] is False
+    assert str(workspace._read_pending(_state(tmp_path), target_id)["diff"]) == (
+        "--- previous\n+++ current\n@@ -1999,3 +1999,4 @@\n"
+        " row 1998\n row 1999\n row 2000\n+Limit is 5."
     )
 
     result = finalize(
@@ -981,3 +985,311 @@ def test_change_with_an_omitted_diff_can_be_finalized(tmp_path: Path) -> None:
         },
     )
     assert result["action"] == "finalized"
+
+
+# --- Review 6241726311 follow-ups ---
+
+
+def _long_page(footer: str, *, scattered: str = "") -> str:
+    rows = [f"row {index}" for index in range(2001)]
+    rows[1000] = "Limit is 5"
+    if scattered:
+        rows[0] = f"{scattered} first"
+        rows[-1] = f"{scattered} last"
+    return "\n".join([*rows, footer]) + "\n"
+
+
+def test_unchanged_passage_cannot_certify_a_change_on_a_huge_diff() -> None:
+    old = _long_page("Updated 1 May", scattered="old")
+    new = _long_page("Updated 2 May", scattered="new")
+    result = monitor.compare_text(new, old, max_diff_lines=50)
+    diff = str(result["diff"])
+    assert result["diff_truncated"] is True
+    assert monitor.LINE_SET_DIFF_NOTICE in diff
+    assert "+Updated 2 May" in diff
+    assert "-Updated 1 May" in diff
+    assert "Limit is 5" not in diff
+    pending = {"url": _A, "diff": diff}
+    for excerpt in ("Limit is 5", "Removed: Limit is 5"):
+        with pytest.raises(WorkspaceError, match="is not in the review's"):
+            workspace._check_report_evidence(
+                pending,
+                f"{_A} {excerpt}",
+                [excerpt],
+                candidate=new.encode(),
+                baseline=old.encode(),
+            )
+
+
+def test_stored_omission_notice_uses_the_line_set_difference() -> None:
+    old = _long_page("Updated 1 May")
+    new = _long_page("Updated 2 May")
+    pending = {"url": _A, "diff": "@@ diff omitted: complexity limit exceeded @@"}
+    with pytest.raises(WorkspaceError, match="not in the review's added text"):
+        workspace._check_report_evidence(
+            pending,
+            f"{_A} Limit is 5",
+            ["Limit is 5"],
+            candidate=new.encode(),
+            baseline=old.encode(),
+        )
+    workspace._check_report_evidence(
+        pending,
+        f"{_A} Updated 2 May. Removed: Updated 1 May",
+        ["Updated 2 May", "Removed: Updated 1 May"],
+        candidate=new.encode(),
+        baseline=old.encode(),
+    )
+
+
+def test_trimmed_diff_matches_the_full_unified_diff() -> None:
+    previous = [f"row {index}" for index in range(60)]
+    current = list(previous)
+    current[30] = "changed"
+    current.insert(45, "inserted")
+    diff, truncated = monitor._bounded_diff(
+        "\n".join(current),
+        "\n".join(previous),
+        max_diff_lines=500,
+        max_diff_bytes=65_536,
+    )
+    expected = "\n".join(
+        monitor.unified_diff(
+            previous, current, fromfile="previous", tofile="current", lineterm=""
+        )
+    )
+    assert (diff, truncated) == (expected, False)
+
+
+def _restore_omitted_review(tmp_path: Path) -> tuple[Path, str, str]:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    run_id = _check(tmp_path, targets)
+    _ingest(tmp_path, targets, target_id, run_id, _long_page("Updated 1 May"))
+    close_run(tmp_path, run_id=run_id)
+    run_id = _check(tmp_path, targets)
+    review = _ingest(tmp_path, targets, target_id, run_id, _long_page("Updated 2 May"))
+    # A review stored by an earlier version kept only the omission notice.
+    path, _ = workspace._pending_paths(_state(tmp_path), target_id)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record.update({
+        "diff": "--- previous\n+++ current\n@@ diff omitted: complexity limit "
+        "exceeded @@",
+        "diff_truncated": True,
+    })
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return targets, target_id, str(review["revision"])
+
+
+def test_restored_omitted_review_shows_the_changed_lines(tmp_path: Path) -> None:
+    _, target_id, _ = _restore_omitted_review(tmp_path)
+    listed = workspace.pending_reviews(tmp_path, target_id=target_id)
+    diff = str(cast("list[dict[str, object]]", listed["reviews"])[0]["diff"])
+    assert "-Updated 1 May" in diff
+    assert "+Updated 2 May" in diff
+    assert "Limit is 5" not in diff
+
+
+def test_truncated_review_can_be_dismissed_with_acknowledgement(
+    tmp_path: Path,
+) -> None:
+    _, target_id, revision = _restore_omitted_review(tmp_path)
+    decision: dict[str, object] = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": False,
+    }
+    assert finalize(tmp_path, decision)["action"] == "manual_review_required"
+    for invalid in (False, "yes"):
+        with pytest.raises(WorkspaceError, match="accept_truncated"):
+            finalize(tmp_path, {**decision, "accept_truncated": invalid})
+    with pytest.raises(WorkspaceError, match="accept_truncated"):
+        finalize(
+            tmp_path,
+            {
+                **decision,
+                "material": True,
+                "report": f"{_A} Updated 2 May",
+                "evidence": ["Updated 2 May"],
+                "accept_truncated": True,
+            },
+        )
+    result = finalize(tmp_path, {**decision, "accept_truncated": True})
+    assert result["action"] == "finalized"
+    assert workspace.pending_reviews(tmp_path)["reviews"] == []
+
+
+def test_repeats_are_numbered_before_deduplication(tmp_path: Path) -> None:
+    path = tmp_path / "links.json"
+
+    def read(order: str) -> list[tuple[str, str | None]]:
+        path.write_text(
+            json.dumps([
+                {"url": f"https://a.example/{name}", "text": "Download"}
+                for name in order
+            ]),
+            encoding="utf-8",
+        )
+        return monitor._read_navigation_entries(path)
+
+    assert read("aba") != read("aab")
+    assert read("aba") == [
+        ("https://a.example/a", "Download"),
+        ("https://a.example/b", "Download\n#2"),
+        ("https://a.example/a", "Download\n#3"),
+    ]
+
+
+def test_earlier_label_scheme_upgrades_without_a_review(tmp_path: Path) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    links = [
+        {"url": "https://a.example/one", "text": "Download"},
+        {"url": "https://a.example/two", "text": "Download"},
+    ]
+    run_id = _check(tmp_path, targets)
+    _ingest(tmp_path, targets, target_id, run_id, "Body\n", links=links)
+    close_run(tmp_path, run_id=run_id)
+    snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
+
+    # The earlier scheme labelled both links with the bare text digest.
+    def digest(value: str) -> str:
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    snapshot.write_text(
+        "Body\n"
+        + "\n".join(
+            f"[a:href:sha256:{digest(link['url'])}:text:sha256:{digest('Download')}]"
+            for link in links
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    run_id = _check(tmp_path, targets)
+    upgraded = _ingest(tmp_path, targets, target_id, run_id, "Body\n", links=links)
+    assert upgraded["action"] == "unchanged"
+    assert ":label:" in snapshot.read_text()
+    assert ":text:" not in snapshot.read_text()
+
+
+def test_terminal_entry_rejects_a_stale_retry_after_a_newer_run(
+    tmp_path: Path,
+) -> None:
+    targets = _targets(tmp_path)
+    ids = _ids(targets)
+    _baselines(tmp_path, targets)
+    first = _check(tmp_path, targets)
+    assert (
+        _ingest(tmp_path, targets, ids[_A], first, "Limit is 10.\n")["action"]
+        == "unchanged"
+    )
+    # A pending review for B keeps the first run open.
+    assert (
+        _ingest(tmp_path, targets, ids[_B], first, "Limit is 5.\n")["action"]
+        == "review"
+    )
+    second = _check(tmp_path, targets)
+    assert _outcomes(tmp_path, first)[ids[_A]] == {
+        "action": "unchanged",
+        "handed_off_to": second,
+    }
+    with pytest.raises(WorkspaceError, match=f"requested again by run {second}"):
+        _ingest(tmp_path, targets, ids[_A], first, "Limit is 10.\n")
+    with pytest.raises(WorkspaceError, match="requested again by run"):
+        record_failure(tmp_path, run_id=first, target_id=ids[_A], reason="x")
+    # Rechecking again does not rewrite the handed-off entry.
+    _check(tmp_path, targets)
+    assert _outcomes(tmp_path, first)[ids[_A]] == {
+        "action": "unchanged",
+        "handed_off_to": second,
+    }
+
+
+def test_handed_off_failure_keeps_its_coverage_reason() -> None:
+    section = workspace._coverage_section(
+        [{"name": "Alpha", "action": "error", "reason": "HTTP 500"}], 1
+    )
+    assert "- Alpha (error: HTTP 500)" in section
+
+
+def test_legacy_superseded_reason_is_not_rendered_as_an_observation() -> None:
+    section = workspace._coverage_section(
+        [
+            {
+                "name": "Alpha",
+                "action": "superseded",
+                "reason": "observed by run 20261001T000000Z-deadbeef",
+            }
+        ],
+        1,
+    )
+    assert "observed by run" not in section
+    assert "requested again by run 20261001T000000Z-deadbeef" in section
+
+
+def test_handed_off_marker_is_validated() -> None:
+    with pytest.raises(WorkspaceError, match="run manifest is invalid"):
+        workspace._validate_run_outcome({"action": "unchanged", "handed_off_to": "x"})
+
+
+def test_pending_baseline_digest_without_snapshot_fails_closed(
+    tmp_path: Path,
+) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    _baselines(tmp_path, targets)
+    state = _state(tmp_path)
+    record_path = state / "observations" / f"{target_id}.json"
+    record = json.loads(record_path.read_text())
+    # A pre-registry promotion recorded only its pending digest before the
+    # snapshot was lost.
+    record.update({
+        "pending_baseline_sha256": record["baseline_sha256"],
+        "pending_baseline_mtime_ns": record["baseline_mtime_ns"],
+        "pending_baseline_updated_at": record["baseline_updated_at"],
+        "baseline_sha256": None,
+        "baseline_mtime_ns": None,
+        "baseline_updated_at": None,
+    })
+    record_path.write_text(json.dumps(record))
+    (state / "snapshots" / f"{target_id}.txt").unlink()
+    (state / "baselines" / f"{target_id}.json").unlink()
+    run_id = _check(tmp_path, targets)
+    with pytest.raises(WorkspaceError, match="baseline snapshot is missing"):
+        _ingest(tmp_path, targets, target_id, run_id, "Limit is 5.\n")
+
+
+def test_linked_text_without_fidelity_is_not_evidence() -> None:
+    document = {"url": _B, "source_url": _B, "text": "Paraphrase", "truncated": False}
+    pending = {
+        "url": _A,
+        "diff": "--- previous\n+++ current\n@@ -1 +1 @@\n+New",
+        "link_review": {"documents": [document], "omitted": 0, "incomplete": False},
+    }
+    workspace._validate_link_review(pending["link_review"])
+    with pytest.raises(WorkspaceError, match="not in the review's added text"):
+        workspace._check_report_evidence(
+            pending, f"{_A} Paraphrase", ["Paraphrase"], candidate=b"", baseline=None
+        )
+    for fidelity in ("partial", 1):
+        with pytest.raises(WorkspaceError, match="pending link review is invalid"):
+            workspace._validate_link_review({
+                "documents": [{**document, "fidelity": fidelity}],
+                "omitted": 0,
+                "incomplete": False,
+            })
+
+
+def test_label_upgrade_compares_each_destination_once() -> None:
+    destination = "a" * 64
+
+    def marker(kind: str, label: str) -> str:
+        return f"[a:href:sha256:{destination}:{kind}:sha256:{label * 64}]"
+
+    previous = "Body\n" + marker("text", "b") + "\n" + marker("text", "c")
+    current = "Body\n" + marker("label", "d") + "\n" + marker("label", "e")
+    result = monitor.compare_text(
+        current, previous, max_diff_lines=50, compare_navigation_markers=True
+    )
+    assert result["status"] == "unchanged"
+    assert result["baseline_upgrade"] is True

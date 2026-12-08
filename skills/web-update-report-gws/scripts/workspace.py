@@ -52,12 +52,14 @@ _UNOBSERVED_OUTCOMES = frozenset({
 })
 _HANDED_OFF_OUTCOMES = frozenset({"removed", "superseded"})
 _MAX_OUTCOME_REASON_CHARS = 500
+_LEGACY_SUPERSEDED = "observed by run "
 _FETCH_FIDELITIES = ("verbatim", "partial")
 _MAX_EVIDENCE_EXCERPTS = 20
 _MAX_EVIDENCE_CHARS = 2_000
 _REMOVED_PREFIX = "Removed: "
 _COVERAGE_START = "<!-- wsum:coverage:start -->"
 _COVERAGE_END = "<!-- wsum:coverage:end -->"
+_UNRECORDED_HEADING = "## Run coverage not recorded"
 _REPORT_DIR = "report"
 _PENDING_RECOVERY_DIR = "recovery"
 _MAX_CSV_BYTES = 1024 * 1024
@@ -90,7 +92,7 @@ _MAX_AGENT_ERROR_CHARS = 500
 _HTTP_FORBIDDEN = 403
 _NAVIGATION_HASH_RE = re.compile(
     r"^\[(?:a|area|link):(?:href|url):sha256:([a-f0-9]{64})"
-    r"(?::text:sha256:[a-f0-9]{64})?\]$",
+    r"(?::(?:label|text):sha256:[a-f0-9]{64})?\]$",
     re.MULTILINE,
 )
 _PENDING_FIELDS = _PENDING_BASE_FIELDS | _PENDING_TEXT_FIELDS | {"interests"}
@@ -867,14 +869,18 @@ def _observed_baseline(state: Path, target_id: str) -> bool:
     """Return whether the observation record bound a promoted baseline.
 
     ``baseline_sha256`` is written only after it matched a promoted snapshot,
-    so it proves a baseline existed even in workspaces that predate the
+    and ``pending_baseline_sha256`` just before a promotion replaces it, so
+    either proves a baseline may exist even in workspaces that predate the
     registry. An unreadable auxiliary record proves nothing.
     """
     try:
         record = _load_observation(state, target_id)
     except WorkspaceError:
         return False
-    return record["baseline_sha256"] is not None
+    return (
+        record["baseline_sha256"] is not None
+        or record["pending_baseline_sha256"] is not None
+    )
 
 
 def _require_baseline_integrity(state: Path, target_id: str, previous: Path) -> None:
@@ -901,9 +907,13 @@ def _validate_run_outcome(value: object) -> dict[str, str] | None:
     outcome = cast("dict[str, object]", value)
     action = outcome.get("action")
     if (
-        not set(outcome) <= {"action", "reason"}
+        not set(outcome) <= {"action", "reason", "handed_off_to"}
         or action not in _OBSERVED_OUTCOMES | _UNOBSERVED_OUTCOMES
         or not all(isinstance(item, str) for item in outcome.values())
+        or (
+            "handed_off_to" in outcome
+            and not _RUN_ID_RE.fullmatch(str(outcome["handed_off_to"]))
+        )
     ):
         raise WorkspaceError("run manifest is invalid")
     return cast("dict[str, str]", outcome)
@@ -994,7 +1004,17 @@ def _reconcile_open_runs(
         manifest = cast("dict[str, Any]", _read_run_manifest(state, open_run_id))
         changed = False
         for target_id, entry in manifest["targets"].items():
-            if entry["outcome"] is not None:
+            outcome = entry["outcome"]
+            if outcome is not None:
+                if (
+                    target_id in rechecked_ids
+                    and outcome["action"] not in _HANDED_OFF_OUTCOMES
+                    and "handed_off_to" not in outcome
+                ):
+                    # Keep the recorded coverage, but a later ingest into this
+                    # run could compare stale content with a newer baseline.
+                    outcome["handed_off_to"] = run_id
+                    changed = True
                 continue
             if target_id not in active_ids:
                 entry["outcome"] = {"action": "removed"}
@@ -1026,6 +1046,11 @@ def _run_target_entry(
     if outcome is not None and outcome["action"] in _HANDED_OFF_OUTCOMES:
         raise WorkspaceError(
             f"target is {outcome['action']} in this run; use the newest run_id"
+        )
+    if outcome is not None and "handed_off_to" in outcome:
+        raise WorkspaceError(
+            f"target was requested again by run {outcome['handed_off_to']}; "
+            "use the newest run_id"
         )
     return manifest, entry
 
@@ -1079,7 +1104,7 @@ def _coverage_section(
     """Render the run's coverage; ``None`` means it was never recorded."""
     if not_observed is None:
         body = [
-            "## Run coverage not recorded",
+            _UNRECORDED_HEADING,
             "",
             (
                 "This run predates run tracking, so which targets it observed "
@@ -1107,8 +1132,13 @@ def _coverage_section(
     ]
     for item in not_observed:
         detail = str(item["action"]).replace("_", " ")
-        if item.get("reason"):
-            detail += f": {' '.join(str(item['reason']).split())}"
+        reason = " ".join(str(item.get("reason") or "").split())
+        if item["action"] == "superseded" and reason.startswith(_LEGACY_SUPERSEDED):
+            # Earlier versions claimed a later run observed the target before
+            # it had fetched anything; only the request is known.
+            reason = "requested again by run " + reason[len(_LEGACY_SUPERSEDED) :]
+        if reason:
+            detail += f": {reason}"
         lines.append(f"- {' '.join(str(item['name']).split())} ({detail})")
     lines.append(_COVERAGE_END)
     return "\n".join(lines)
@@ -1175,7 +1205,15 @@ def close_run(workspace: str | Path, *, run_id: str) -> dict[str, object]:
             "blocked": blocked,
         }
     not_observed = [
-        {"target_id": tid, "name": entry["name"], **entry["outcome"]}
+        {
+            "target_id": tid,
+            "name": entry["name"],
+            **{
+                key: value
+                for key, value in entry["outcome"].items()
+                if key != "handed_off_to"
+            },
+        }
         for tid, entry in sorted(targets.items())
         if entry["outcome"]["action"] in _UNOBSERVED_OUTCOMES
     ]
@@ -1192,6 +1230,8 @@ def close_run(workspace: str | Path, *, run_id: str) -> dict[str, object]:
         section = None
         if existing is None:
             coverage = "none"
+        elif _UNRECORDED_HEADING.encode() in existing:
+            coverage = "unrecorded"
     report_path = (
         _write_coverage(root, run_id, section)
         if section is not None
@@ -1512,6 +1552,7 @@ def _follow_added_links(  # ruff: ignore[too-many-locals, too-many-statements]
                 "source_url": document.source_url,
                 "text": bounded,
                 "truncated": truncated,
+                "fidelity": "verbatim",
             })
             review_bytes -= len(bounded.encode("utf-8"))
             incomplete = incomplete or truncated
@@ -1663,9 +1704,16 @@ def _validate_link_review(value: object) -> dict[str, object]:
         if not isinstance(entry, dict):
             raise WorkspaceError("pending link review is invalid")
         item = cast("dict[str, object]", entry)
-        if set(item) not in (
-            {"url", "error"},
-            {"url", "source_url", "text", "truncated"},
+        # Entries without ``fidelity`` predate the child fidelity contract;
+        # they stay readable but their text is never admissible evidence.
+        if (
+            set(item)
+            not in (
+                {"url", "error"},
+                {"url", "source_url", "text", "truncated"},
+                {"url", "source_url", "text", "truncated", "fidelity"},
+            )
+            or item.get("fidelity", "verbatim") != "verbatim"
         ):
             raise WorkspaceError("pending link review is invalid")
         for field in set(item) - {"truncated"}:
@@ -2907,6 +2955,15 @@ def _pending_review(
         context = _review_context(pending)
         if current_context == {}:
             context["interests"] = []
+    diff = str(pending["diff"])
+    baseline = _read_snapshot(state / "snapshots" / f"{target_id}.txt")
+    if _diff_changes(diff) is None and baseline is not None:
+        # An earlier version stored only an omission notice for a large diff;
+        # show the changed lines instead so the reviewer can judge them.
+        diff = monitor.line_set_diff(
+            candidate_data.decode("utf-8").splitlines(),
+            baseline.decode("utf-8").splitlines(),
+        )
 
     return {
         "action": "review",
@@ -2914,7 +2971,7 @@ def _pending_review(
         "target_id": target_id,
         "revision": pending["revision"],
         **context,
-        "diff": pending["diff"],
+        "diff": diff,
         "diff_truncated": pending["diff_truncated"],
         **({"link_review": pending["link_review"]} if "link_review" in pending else {}),
     }
@@ -3622,34 +3679,52 @@ def _evidence_text(text: str) -> str:
     return " ".join(re.sub(r"(?m)^[ \t]*(?:>[ \t]?)+", "", text).split())
 
 
+def _diff_changes(diff: str) -> tuple[list[str], list[str]] | None:
+    """Return a diff's (added, removed) lines, or ``None`` if it has none."""
+    lines = [
+        line
+        for line in diff.splitlines()
+        if line[:1] in {"+", "-"} and not line.startswith(("+++", "---"))
+    ]
+    if not lines:
+        return None
+    return (
+        [line[1:] for line in lines if line[0] == "+"],
+        [line[1:] for line in lines if line[0] == "-"],
+    )
+
+
+def _line_set_changes(
+    candidate: bytes, baseline: bytes | None
+) -> tuple[list[str], list[str]]:
+    return monitor.line_set_changes(
+        candidate.decode("utf-8").splitlines(),
+        [] if baseline is None else baseline.decode("utf-8").splitlines(),
+    )
+
+
 def _retained_evidence(
     pending: Mapping[str, object], candidate: bytes, baseline: bytes | None
 ) -> tuple[str, str]:
     """Return normalized (added, removed) evidence a review retained.
 
-    Added evidence is the diff's ``+`` lines plus linked-document text;
-    removed evidence is its ``-`` lines. When the diff retained no changed
-    line at all (omitted for size), the candidate and baseline texts stand in
-    so a confirmed change can still be finalized with exact quotes.
+    Added evidence is the diff's ``+`` lines plus verbatim linked-document
+    text; removed evidence is its ``-`` lines. A diff stored without any
+    changed line (omitted for size by an earlier version) is replaced by the
+    line-set difference of candidate and baseline, so a passage present in
+    both versions is never evidence of a change.
     """
-    lines = [
-        line
-        for line in str(pending["diff"]).splitlines()
-        if line[:1] in {"+", "-"} and not line.startswith(("+++", "---"))
-    ]
-    if lines:
-        added = [line[1:] for line in lines if line[0] == "+"]
-        removed = [line[1:] for line in lines if line[0] == "-"]
-    else:
-        added = [candidate.decode("utf-8")]
-        removed = [] if baseline is None else [baseline.decode("utf-8")]
+    changes = _diff_changes(str(pending["diff"]))
+    added, removed = (
+        _line_set_changes(candidate, baseline) if changes is None else changes
+    )
     link_review = pending.get("link_review")
     if isinstance(link_review, Mapping):
         documents = cast("Mapping[str, object]", link_review)["documents"]
         added.extend(
             str(document["text"])
             for document in cast("list[Mapping[str, object]]", documents)
-            if "text" in document
+            if document.get("fidelity") == "verbatim"
         )
     return _evidence_text("\n".join(added)), _evidence_text("\n".join(removed))
 
@@ -3691,6 +3766,7 @@ def _validate_decision(
 ) -> tuple[str, str, bool, str | None, list[str]]:
     """Validate a decision; return target, revision, materiality, report, evidence."""
     unsupported = set(payload) - {
+        "accept_truncated",
         "evidence",
         "material",
         "report",
@@ -3719,6 +3795,10 @@ def _validate_decision(
         evidence = _validate_evidence(payload.get("evidence"))
     elif "evidence" in payload:
         raise WorkspaceError("non-material decisions take no evidence")
+    if "accept_truncated" in payload and (
+        payload["accept_truncated"] is not True or material
+    ):
+        raise WorkspaceError("accept_truncated must be true on a non-material decision")
     return target_id, revision, material, report, evidence
 
 
@@ -3807,7 +3887,11 @@ def finalize(
         raise WorkspaceError("pending decision target does not match")
     if pending["revision"] != revision:
         raise WorkspaceError("decision revision does not match pending review")
-    if pending["diff_truncated"] is True and not material:
+    if (
+        pending["diff_truncated"] is True
+        and not material
+        and payload.get("accept_truncated") is not True
+    ):
         return {"action": "manual_review_required", "target_id": target_id}
     if report is not None:
         _check_report_evidence(

@@ -1955,7 +1955,7 @@ def test_pending_reviews_grouped_without_targets_uses_persisted_context(
                 "enabled": True,
             }
         ],
-        "diff": "persisted diff",
+        "diff": "@@ -1 +1 @@\n+persisted diff",
     })
     metadata.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -1970,7 +1970,7 @@ def test_pending_reviews_grouped_without_targets_uses_persisted_context(
     assert (
         cast("list[dict[str, object]]", review["interests"])[0]["keywords"] == "pricing"
     )
-    assert review["diff"] == "persisted diff"
+    assert review["diff"] == "@@ -1 +1 @@\n+persisted diff"
 
 
 def test_pending_review_rejects_candidate_hash_mismatch(tmp_path: Path) -> None:
@@ -6214,12 +6214,14 @@ def test_agent_mode_ingest_collects_linked_documents_from_the_agent(  # ruff: ig
                 "source_url": child,
                 "text": "Release notes\n",
                 "truncated": False,
+                "fidelity": "verbatim",
             },
             {
                 "url": nested,
                 "source_url": nested,
                 "text": "Details\n",
                 "truncated": False,
+                "fidelity": "verbatim",
             },
         ],
         "omitted": 0,

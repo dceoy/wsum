@@ -26,6 +26,7 @@ import tempfile
 import threading
 import urllib.request
 import xml.etree.ElementTree as ET  # ruff: ignore[suspicious-xml-etree-import]
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -38,12 +39,17 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Sequence
 
 _DEFAULT_MAX_BYTES = 10 * 1024 * 1024
 _DEFAULT_MAX_DIFF_LINES = 200
 _DEFAULT_MAX_DIFF_BYTES = 65_536
 _DEFAULT_MAX_DIFF_COMPLEXITY = 4_000_000
+_DIFF_CONTEXT_LINES = 3
+_HUNK_HEADER_RE = re.compile(r"@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@")
+LINE_SET_DIFF_NOTICE = (
+    "complexity limit exceeded: changed lines listed without positions"
+)
 _DEFAULT_TIMEOUT = 30.0
 _DEFAULT_MAX_REDIRECTS = 10
 _HTTP_FORBIDDEN = 403
@@ -52,12 +58,20 @@ _USER_AGENT = f"wsum/{_VERSION}"
 _MAX_NAVIGATION_LINKS_FILE_BYTES = 512 * 1024
 _MAX_NAVIGATION_LINKS = 500
 _NAVIGATION_LINK_MARKER_RE = re.compile(
-    r"^\[(?:a|area):href:sha256:([a-f0-9]{64})(?::text:sha256:([a-f0-9]{64}))?\]$",
+    r"^\[(?:a|area):href:sha256:([a-f0-9]{64})"
+    r"(?::(?:label|text):sha256:([a-f0-9]{64}))?\]$",
     re.MULTILINE,
 )
 _MAX_NAVIGATION_LABEL_CHARS = 1_000
+# ``label`` markers bind every labelled link to its occurrence in page order.
+# ``text`` markers are an earlier scheme whose digests are not comparable.
 _NAVIGATION_LABEL_RE = re.compile(
-    r"^(\[(?:a|area):href:sha256:[a-f0-9]{64}):text:sha256:[a-f0-9]{64}\]$",
+    r"^(\[(?:a|area):href:sha256:[a-f0-9]{64}):label:sha256:[a-f0-9]{64}\]$",
+    re.MULTILINE,
+)
+_ANY_NAVIGATION_LABEL_RE = re.compile(
+    r"^(\[(?:a|area):href:sha256:[a-f0-9]{64})"
+    r":(?:label|text):sha256:[a-f0-9]{64}\]$",
     re.MULTILINE,
 )
 _DEFAULT_MAX_PDF_DECOMPRESSED_BYTES = 20 * 1024 * 1024
@@ -148,7 +162,6 @@ _SENSITIVE_QUERY_SUFFIXES = (
 )
 _QUERY_SEPARATOR_RE = re.compile(r"[\s._-]+")
 _MAX_NESTED_URL_DEPTH = 5
-_LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _WHITESPACE_RE = re.compile(r"[ \t\f\v]+")
 _FEED_CONTENT_TYPES = {"application/atom+xml", "application/rss+xml"}
 _XML_CONTENT_TYPES = {
@@ -603,8 +616,9 @@ def _read_navigation_entries(path: Path | None) -> list[tuple[str, str | None]]:
 
     Each entry is an absolute HTTP(S) URL or ``{"url": ..., "text": ...}``,
     listed in page order. A label binds the destination to the visible link
-    text (and, for repeated text, to its occurrence), so swapping the
-    destinations of two labelled links is a change, not a reordering.
+    text and to that text's occurrence on the page (every repeat counts, even
+    of the same destination), so moving a destination between two links with
+    the same text is a change, not a reordering.
     """
     if path is None:
         return []
@@ -625,18 +639,19 @@ def _read_navigation_entries(path: Path | None) -> list[tuple[str, str | None]]:
     seen: set[tuple[str, str | None]] = set()
     occurrences: dict[str, int] = {}
     for item in items:
-        entry = _navigation_entry(item)
-        if entry in seen:
-            continue
-        seen.add(entry)
-        destination, label = entry
+        destination, label = _navigation_entry(item)
         if label is not None:
             # Repeated link text ("Download", "Download") is told apart by its
-            # order on the page, so swapping those destinations is a change.
+            # order on the page. Repeats are numbered before any deduplication,
+            # so [A, B, A] and [A, A, B] bind different destinations to #2.
             occurrences[label] = occurrences.get(label, 0) + 1
             if occurrences[label] > 1:
                 label = f"{label}\n#{occurrences[label]}"
-        entries.append((destination, label))
+        entry = (destination, label)
+        if entry in seen:
+            continue
+        seen.add(entry)
+        entries.append(entry)
     return entries
 
 
@@ -668,7 +683,7 @@ def _include_navigation_links(
             markers.append(
                 f"[a:href:sha256:{digest}]"
                 if label_digest is None
-                else f"[a:href:sha256:{digest}:text:sha256:{label_digest}]"
+                else f"[a:href:sha256:{digest}:label:sha256:{label_digest}]"
             )
             existing.add(identity)
     if not markers:
@@ -2391,39 +2406,13 @@ def _utf8_prefix(value: str, max_bytes: int) -> str:
     return ""
 
 
-def _bounded_diff(
-    current: str,
-    previous: str,
-    *,
-    max_diff_lines: int,
-    max_diff_bytes: int,
+def _bounded_lines(
+    lines: Iterable[str], *, max_diff_lines: int, max_diff_bytes: int
 ) -> tuple[str, bool]:
-    """Render a unified diff under output and pre-computation complexity bounds."""
-    previous_line_count = _line_count(previous)
-    current_line_count = _line_count(current)
-    if previous_line_count * current_line_count > _DEFAULT_MAX_DIFF_COMPLEXITY:
-        marker = "\n".join(
-            [
-                "--- previous",
-                "+++ current",
-                "@@ diff omitted: complexity limit exceeded @@",
-            ][:max_diff_lines]
-        )
-        return _utf8_prefix(marker, max_diff_bytes), True
-    previous_lines = previous.splitlines()
-    current_lines = current.splitlines()
-
+    """Join diff lines until the output line or byte bound is reached."""
     parts: list[str] = []
     size = 0
-    for emitted_lines, line in enumerate(
-        unified_diff(
-            previous_lines,
-            current_lines,
-            fromfile="previous",
-            tofile="current",
-            lineterm="",
-        )
-    ):
+    for emitted_lines, line in enumerate(lines):
         if emitted_lines >= max_diff_lines:
             return "".join(parts), True
         separator = "" if not parts else "\n"
@@ -2437,16 +2426,131 @@ def _bounded_diff(
     return "".join(parts), False
 
 
-def _line_count(value: str) -> int:
-    """Count lines using the same boundary characters as ``str.splitlines``."""
-    count = 0
-    last_end = 0
-    for match in _LINE_BREAK_RE.finditer(value):
-        count += 1
-        last_end = match.end()
-    if value and last_end != len(value):
-        count += 1
-    return count
+def line_set_changes(
+    current_lines: Sequence[str], previous_lines: Sequence[str]
+) -> tuple[list[str], list[str]]:
+    """Return (added, removed) lines by multiset difference, in source order.
+
+    This costs linear time, so it stands in for a diff that is too complex
+    to compute. A passage present in both versions is in neither list.
+    """
+    added_counts = Counter(current_lines)
+    added_counts.subtract(previous_lines)
+    removed_counts = Counter(previous_lines)
+    removed_counts.subtract(current_lines)
+    added: list[str] = []
+    for line in current_lines:
+        if added_counts[line] > 0:
+            added_counts[line] -= 1
+            added.append(line)
+    removed: list[str] = []
+    for line in previous_lines:
+        if removed_counts[line] > 0:
+            removed_counts[line] -= 1
+            removed.append(line)
+    return added, removed
+
+
+def line_set_diff(
+    current_lines: Sequence[str],
+    previous_lines: Sequence[str],
+    *,
+    max_diff_lines: int = _DEFAULT_MAX_DIFF_LINES,
+    max_diff_bytes: int = _DEFAULT_MAX_DIFF_BYTES,
+) -> str:
+    """Render the line-set difference as a bounded, position-free diff."""
+    added, removed = line_set_changes(current_lines, previous_lines)
+    rendered, _ = _bounded_lines(
+        [
+            "--- previous",
+            "+++ current",
+            f"@@ {LINE_SET_DIFF_NOTICE} @@",
+            *(f"-{line}" for line in removed),
+            *(f"+{line}" for line in added),
+        ],
+        max_diff_lines=max_diff_lines,
+        max_diff_bytes=max_diff_bytes,
+    )
+    return rendered
+
+
+def _shift_hunk_header(line: str, offset: int) -> str:
+    """Shift a unified-diff hunk header by lines trimmed before the diff."""
+    match = _HUNK_HEADER_RE.fullmatch(line)
+    if match is None or not offset:
+        return line
+    return (
+        f"@@ -{int(match.group(1)) + offset}{match.group(2) or ''} "
+        f"+{int(match.group(3)) + offset}{match.group(4) or ''} @@"
+    )
+
+
+def _bounded_diff(
+    current: str,
+    previous: str,
+    *,
+    max_diff_lines: int,
+    max_diff_bytes: int,
+) -> tuple[str, bool]:
+    """Render a unified diff under output and pre-computation complexity bounds.
+
+    Lines shared at the start and end are trimmed (keeping diff context)
+    before the complexity bound applies, so a localized change on a long page
+    still gets an exact diff. Beyond the bound, the changed lines are listed
+    without positions and the diff is marked truncated.
+    """
+    previous_lines = previous.splitlines()
+    current_lines = current.splitlines()
+    shortest = min(len(previous_lines), len(current_lines))
+    prefix = 0
+    while prefix < shortest and previous_lines[prefix] == current_lines[prefix]:
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < shortest - prefix
+        and previous_lines[-1 - suffix] == current_lines[-1 - suffix]
+    ):
+        suffix += 1
+    start = max(prefix - _DIFF_CONTEXT_LINES, 0)
+    trimmed_end = max(suffix - _DIFF_CONTEXT_LINES, 0)
+    previous_middle = previous_lines[start : len(previous_lines) - trimmed_end]
+    current_middle = current_lines[start : len(current_lines) - trimmed_end]
+    if len(previous_middle) * len(current_middle) > _DEFAULT_MAX_DIFF_COMPLEXITY:
+        rendered = line_set_diff(
+            current_middle,
+            previous_middle,
+            max_diff_lines=max_diff_lines,
+            max_diff_bytes=max_diff_bytes,
+        )
+        return rendered, True
+    return _bounded_lines(
+        (
+            _shift_hunk_header(line, start)
+            for line in unified_diff(
+                previous_middle,
+                current_middle,
+                fromfile="previous",
+                tofile="current",
+                lineterm="",
+                n=_DIFF_CONTEXT_LINES,
+            )
+        ),
+        max_diff_lines=max_diff_lines,
+        max_diff_bytes=max_diff_bytes,
+    )
+
+
+def _strip_navigation_labels(text: str) -> str:
+    """Reduce labelled link markers to their destinations, once each."""
+    seen: set[str] = set()
+    lines: list[str] = []
+    for line in _ANY_NAVIGATION_LABEL_RE.sub(r"\1]", text).split("\n"):
+        if _NAVIGATION_LINK_MARKER_RE.fullmatch(line):
+            if line in seen:
+                continue
+            seen.add(line)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def compare_text(
@@ -2473,17 +2577,21 @@ def compare_text(
     previous_hash = _sha256(previous)
     comparison_current = current
     comparison_previous = previous
-    # A baseline saved before link labels existed is compared by destination
-    # only; an otherwise identical page then upgrades that baseline in place.
+    # A baseline saved without current-scheme link labels (none, or the earlier
+    # ``text`` scheme) is compared by destination only; an otherwise identical
+    # page then upgrades that baseline in place.
     label_upgrade = (
         compare_navigation_markers
         and _NAVIGATION_LABEL_RE.search(previous) is None
         and _NAVIGATION_LABEL_RE.search(current) is not None
     )
     if label_upgrade:
-        comparison_current = _NAVIGATION_LABEL_RE.sub(r"\1]", current)
+        comparison_current = _strip_navigation_labels(current)
+        comparison_previous = _strip_navigation_labels(previous)
     if compare_navigation_markers:
-        navigation_pair = _navigation_comparison_pair(comparison_current, previous)
+        navigation_pair = _navigation_comparison_pair(
+            comparison_current, comparison_previous
+        )
         if navigation_pair is not None:
             comparison_current, comparison_previous = navigation_pair
 
