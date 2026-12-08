@@ -56,6 +56,10 @@ _NAVIGATION_LINK_MARKER_RE = re.compile(
     re.MULTILINE,
 )
 _MAX_NAVIGATION_LABEL_CHARS = 1_000
+_NAVIGATION_LABEL_RE = re.compile(
+    r"^(\[(?:a|area):href:sha256:[a-f0-9]{64}):text:sha256:[a-f0-9]{64}\]$",
+    re.MULTILINE,
+)
 _DEFAULT_MAX_PDF_DECOMPRESSED_BYTES = 20 * 1024 * 1024
 _DEFAULT_MAX_PDF_EXTRACTED_CHARS = 10 * 1024 * 1024
 _DEFAULT_MAX_PDF_PAGES = 1_000
@@ -2459,8 +2463,17 @@ def compare_text(
     previous_hash = _sha256(previous)
     comparison_current = current
     comparison_previous = previous
+    # A baseline saved before link labels existed is compared by destination
+    # only; an otherwise identical page then upgrades that baseline in place.
+    label_upgrade = (
+        compare_navigation_markers
+        and _NAVIGATION_LABEL_RE.search(previous) is None
+        and _NAVIGATION_LABEL_RE.search(current) is not None
+    )
+    if label_upgrade:
+        comparison_current = _NAVIGATION_LABEL_RE.sub(r"\1]", current)
     if compare_navigation_markers:
-        navigation_pair = _navigation_comparison_pair(current, previous)
+        navigation_pair = _navigation_comparison_pair(comparison_current, previous)
         if navigation_pair is not None:
             comparison_current, comparison_previous = navigation_pair
 
@@ -2471,6 +2484,7 @@ def compare_text(
             "previous_sha256": previous_hash,
             "diff": "",
             "diff_truncated": False,
+            **({"baseline_upgrade": True} if label_upgrade else {}),
         }
 
     bounded, truncated = _bounded_diff(

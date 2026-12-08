@@ -1333,7 +1333,9 @@ def _monitor_target_from_source(
                 # Nothing is recorded until the agent supplies every needed URL.
                 return {"action": "agent_links_required", "urls": missing}
             result["link_review"] = link_review
-        if result.get("status") in {"baseline", "changed"}:
+        if result.get("status") in {"baseline", "changed"} or result.get(
+            "baseline_upgrade"
+        ):
             candidate_data = _read_text_bytes(candidate, "candidate")
     return _handle_monitor_result(
         state, target, result, run_id, candidate_data=candidate_data
@@ -2327,6 +2329,19 @@ def _handle_monitor_result(
     target_id = str(target["target_id"])
     status = result.get("status")
     if status == "unchanged":
+        if result.get("baseline_upgrade") is True:
+            # Same content, newer link-label representation: adopt it so later
+            # runs compare labelled links.
+            upgraded = _promote_snapshot(
+                state,
+                target_id=target_id,
+                expected_sha256=result.get("previous_sha256"),
+                candidate_sha256=result.get("sha256"),
+                candidate_source=candidate_source,
+                candidate_data=candidate_data,
+            )
+            if upgraded.get("action") != "snapshot_promoted":
+                return {"action": "snapshot_conflict", "target_id": target_id}
         _discard_pending(state, target_id)
         return {"action": "unchanged", "target_id": target_id, "name": target["name"]}
     if status == "baseline":

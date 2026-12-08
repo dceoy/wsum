@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import NoReturn, cast
@@ -705,3 +706,76 @@ def test_unknown_run_and_pending_targets_stay_open(tmp_path: Path) -> None:
     )
     workspace._reconcile_open_runs(_state(tmp_path), {target_id}, set(), run_id)
     assert _outcomes(tmp_path, run_id) == {target_id: None}
+
+
+def test_unlabelled_baseline_upgrades_without_a_review(tmp_path: Path) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target_id = _ids(targets)[_A]
+    page = "Current release\nArchived release\n"
+    run_id = _check(tmp_path, targets)
+    _ingest(
+        tmp_path,
+        targets,
+        target_id,
+        run_id,
+        page,
+        links=["https://a.example/current", "https://a.example/archive"],
+    )
+    snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
+    assert ":text:" not in snapshot.read_text()
+
+    run_id = _check(tmp_path, targets)
+    upgraded = _ingest(
+        tmp_path,
+        targets,
+        target_id,
+        run_id,
+        page,
+        links=_labelled("Current release", "Archived release"),
+    )
+    assert upgraded["action"] == "unchanged"
+    assert ":text:" in snapshot.read_text()
+
+    run_id = _check(tmp_path, targets)
+    swapped = _ingest(
+        tmp_path,
+        targets,
+        target_id,
+        run_id,
+        page,
+        links=_labelled("Archived release", "Current release"),
+    )
+    assert swapped["action"] == "review"
+
+
+def test_change_against_unlabelled_baseline_diffs_without_label_noise() -> None:
+    current = "Body two\n[a:href:sha256:" + "a" * 64 + ":text:sha256:" + "b" * 64 + "]"
+    previous = "Body one\n[a:href:sha256:" + "a" * 64 + "]"
+    result = monitor.compare_text(
+        current, previous, max_diff_lines=50, compare_navigation_markers=True
+    )
+    assert result["status"] == "changed"
+    assert ":text:" not in str(result["diff"])
+    assert "baseline_upgrade" not in result
+
+
+def test_label_upgrade_conflict_keeps_the_baseline(tmp_path: Path) -> None:
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    target = workspace.load_targets(targets)[0]
+    state = _state(tmp_path)
+    snapshots = state / "snapshots"
+    snapshots.mkdir(parents=True)
+    (snapshots / f"{target['target_id']}.txt").write_text("other\n")
+    result = workspace._handle_monitor_result(
+        state,
+        target,
+        {
+            "status": "unchanged",
+            "baseline_upgrade": True,
+            "sha256": hashlib.sha256(b"x").hexdigest(),
+            "previous_sha256": "d" * 64,
+        },
+        "20261001T000000Z-deadbeef",
+        candidate_data=b"x",
+    )
+    assert result["action"] == "snapshot_conflict"
