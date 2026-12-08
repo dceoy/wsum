@@ -251,7 +251,7 @@ This is the recovery API for persistent or composite runtimes. Do not read or re
 For a material change, compose a concise Markdown section beginning with a level-two heading and containing:
 
 - the monitored URL exactly as returned in the review (required)
-- one or more **evidence excerpts** copied verbatim from the retained diff's added lines or linked-document text, each quoted in the report (for example as a `>` block quote); text the change removed is quoted with the prefix `Removed: ` in both `evidence` and the report, so old wording cannot be presented as the current state; the excerpts let a reader check the summary against what was observed
+- one or more **evidence excerpts** copied verbatim from the retained diff's added lines or linked-document text, each quoted in the report (for example as a `>` block quote); text the change removed is quoted as `Removed: <excerpt>` in both `evidence` and the report, so old wording cannot be presented as the current state; the excerpts let a reader check the summary against what was observed
 - names of affected enabled interests
 - relevant keywords and optional metadata where useful
 - one concise summary of the meaningful change without repeating it across interests
@@ -268,7 +268,7 @@ Then pass an internal decision object:
 }
 ```
 
-A material decision requires 1–20 `evidence` excerpts of at most 2,000 characters each. `finalize` rejects the decision, leaving the review pending, unless the report contains the monitored URL, and each excerpt appears both in the report and in the retained added text or linked-document text (for a `Removed: ` excerpt, in the removed text); whitespace and block-quote markers are ignored. When the diff kept no changed line (omitted for size), the full candidate stands in for the added text and the previous baseline for the removed text. This binds the report to its evidence; it cannot prove the summary's wording is correct. A non-material decision takes no `evidence`.
+A material decision requires 1–20 `evidence` excerpts of at most 2,000 characters each. `finalize` rejects the decision, leaving the review pending, unless the report contains the monitored URL, and each excerpt appears both in the report and in the retained added text or linked-document text (for a `Removed: <excerpt>`, in the removed text); whitespace and block-quote markers are ignored. When the diff kept no changed line (omitted for size), the full candidate stands in for the added text and the previous baseline for the removed text. This binds the report to its evidence; it cannot prove the summary's wording is correct. A non-material decision takes no `evidence`.
 
 Write one managed report section per URL and finalize once. For a change non-material to every enabled interest, omit `report` and set `material` to `false`.
 
