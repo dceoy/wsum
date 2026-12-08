@@ -1654,6 +1654,31 @@ def test_adjacent_swap_lists_only_the_moved_line() -> None:
     assert monitor.line_set_diff(["a"], ["a"]) == "--- previous\n+++ current"
 
 
+def test_moved_item_with_a_repeated_line_lists_only_that_item() -> None:
+    def item(index: int) -> list[str]:
+        return [f"Item {index}", f"Details {index}", "Add to cart"]
+
+    items = [item(index) for index in range(1, 1500)]
+    old = "\n".join(line for lines in items for line in lines) + "\n"
+    moved = [*items[1:], items[0]]
+    new = "\n".join(line for lines in moved for line in lines) + "\n"
+    diff = str(monitor.compare_text(new, old, max_diff_lines=50)["diff"])
+    assert diff.endswith(
+        f"@@ {monitor.REORDER_DIFF_NOTICE} @@\n-Item 1\n-Details 1\n-Add to cart\n"
+        f"@@ {monitor.MOVED_TO_DIFF_NOTICE} @@\n Details 1499\n+Add to cart\n"
+        "+Item 1\n+Details 1"
+    )
+    _evidence(["Item 1", "Removed: Details 1"], new, old, diff)
+    for excerpt in ("Details 700", "Removed: Item 700"):
+        with pytest.raises(WorkspaceError, match=r"is not (added|removed) text"):
+            _evidence([excerpt], new, old, diff)
+
+
+def test_reorder_among_repeated_lines_is_marked_but_not_listed() -> None:
+    diff = monitor.line_set_diff(["b", "a", "b", "a"], ["a", "b", "a", "b"])
+    assert diff.endswith(f"@@ {monitor.REORDER_DIFF_NOTICE} @@")
+
+
 def test_block_move_on_a_large_page_lists_only_the_moved_block() -> None:
     rows = [f"row {index}" for index in range(5000)]
     block = [f"notice {index}" for index in range(10)]

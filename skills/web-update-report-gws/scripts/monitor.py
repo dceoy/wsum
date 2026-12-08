@@ -27,13 +27,14 @@ import threading
 import urllib.request
 import xml.etree.ElementTree as ET  # ruff: ignore[suspicious-xml-etree-import]
 from bisect import bisect_left
-from collections import Counter, defaultdict, deque
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from difflib import unified_diff
 from email.message import Message
 from html.parser import HTMLParser
+from itertools import pairwise
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
@@ -2492,22 +2493,12 @@ def _split_line_set(
     return only, shared
 
 
-def _moved_lines(current: Sequence[str], previous: Sequence[str]) -> list[str]:
-    """List the shared lines that moved, at their previous then new positions.
-
-    The k-th occurrence of a line in one version is matched with its k-th
-    occurrence in the other; the longest run of matches kept in order is
-    unchanged, so moving one block lists only that block, never the lines it
-    shifted. This costs O(n log n) for the pages too large to diff.
-    """
-    positions: dict[str, deque[int]] = defaultdict(deque)
-    for index, line in enumerate(current):
-        positions[line].append(index)
-    target = [positions[line].popleft() for line in previous]
+def _in_order_anchors(pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the longest run of (previous, current) pairs kept in order."""
     tails: list[int] = []
     tail_indexes: list[int] = []
     parents: list[int] = []
-    for index, position in enumerate(target):
+    for index, (_, position) in enumerate(pairs):
         rank = bisect_left(tails, position)
         if rank == len(tails):
             tails.append(position)
@@ -2516,28 +2507,79 @@ def _moved_lines(current: Sequence[str], previous: Sequence[str]) -> list[str]:
             tails[rank] = position
             tail_indexes[rank] = index
         parents.append(tail_indexes[rank - 1] if rank else -1)
-    kept: set[int] = set()
+    kept: list[tuple[int, int]] = []
     index = tail_indexes[-1] if tail_indexes else -1
     while index >= 0:
-        kept.add(index)
+        kept.append(pairs[index])
         index = parents[index]
-    moved = {index for index in range(len(previous)) if index not in kept}
+    return kept[::-1]
 
-    def listing(lines: Sequence[str], indexes: set[int], sign: str) -> list[str]:
+
+def _gap_surplus(lines: Sequence[str], gap: range, others: Iterable[str]) -> list[int]:
+    """Return the indexes in ``gap`` whose lines the other version's gap lacks."""
+    counts = Counter(lines[index] for index in gap)
+    counts.subtract(others)
+    surplus: list[int] = []
+    for index in gap:
+        if counts[lines[index]] > 0:
+            counts[lines[index]] -= 1
+            surplus.append(index)
+    return surplus
+
+
+def _moved_lines(current: Sequence[str], previous: Sequence[str]) -> list[str]:
+    """List the shared lines that moved, at their previous then new positions.
+
+    Only lines that occur once in each version anchor the order (as in a
+    patience diff), so a repeated line such as "Add to cart" never drags
+    unchanged lines into the listing. The longest run of anchors kept in
+    order is unchanged; between two kept anchors, the lines one version has
+    and the other lacks moved. Moving one block thus lists only that block,
+    never the lines it shifted. A reordering confined to repeated lines
+    between two anchors is marked but not listed. This costs O(n log n).
+    """
+    if list(current) == list(previous):
+        return []
+    previous_counts, current_counts = Counter(previous), Counter(current)
+    current_unique = {
+        line: index for index, line in enumerate(current) if current_counts[line] == 1
+    }
+    kept = _in_order_anchors([
+        (index, current_unique[line])
+        for index, line in enumerate(previous)
+        if previous_counts[line] == 1 and line in current_unique
+    ])
+    moved_from: list[int] = []
+    moved_to: list[int] = []
+    bounds = [(-1, -1), *kept, (len(previous), len(current))]
+    for (previous_start, current_start), (previous_end, current_end) in pairwise(
+        bounds
+    ):
+        previous_gap = range(previous_start + 1, previous_end)
+        current_gap = range(current_start + 1, current_end)
+        moved_from += _gap_surplus(
+            previous, previous_gap, (current[index] for index in current_gap)
+        )
+        moved_to += _gap_surplus(
+            current, current_gap, (previous[index] for index in previous_gap)
+        )
+
+    def listing(lines: Sequence[str], indexes: list[int], sign: str) -> list[str]:
         body: list[str] = []
-        for line_index in sorted(indexes):
-            if line_index > 0 and line_index - 1 not in indexes:
+        listed = set(indexes)
+        for line_index in indexes:
+            if line_index > 0 and line_index - 1 not in listed:
                 body.append(f" {lines[line_index - 1]}")
             body.append(f"{sign}{lines[line_index]}")
         return body
 
-    if not moved:
-        return []
+    if not moved_from:
+        return [f"@@ {REORDER_DIFF_NOTICE} @@"]
     return [
         f"@@ {REORDER_DIFF_NOTICE} @@",
-        *listing(previous, moved, "-"),
+        *listing(previous, moved_from, "-"),
         f"@@ {MOVED_TO_DIFF_NOTICE} @@",
-        *listing(current, {target[index] for index in moved}, "+"),
+        *listing(current, moved_to, "+"),
     ]
 
 
