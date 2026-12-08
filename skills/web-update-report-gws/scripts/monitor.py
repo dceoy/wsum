@@ -2473,29 +2473,36 @@ def _bounded_lines(
     return "".join(parts), False
 
 
-def line_set_changes(
-    current_lines: Sequence[str], previous_lines: Sequence[str]
+def _split_line_set(
+    lines: Sequence[str], others: Sequence[str]
 ) -> tuple[list[str], list[str]]:
-    """Return (added, removed) lines by multiset difference, in source order.
+    """Split ``lines`` into (only here, shared) by multiset difference."""
+    counts = Counter(lines)
+    counts.subtract(others)
+    only: list[str] = []
+    shared: list[str] = []
+    for line in lines:
+        if counts[line] > 0:
+            counts[line] -= 1
+            only.append(line)
+        else:
+            shared.append(line)
+    return only, shared
 
-    This costs linear time, so it stands in for a diff that is too complex
-    to compute. A passage present in both versions is in neither list.
-    """
-    added_counts = Counter(current_lines)
-    added_counts.subtract(previous_lines)
-    removed_counts = Counter(previous_lines)
-    removed_counts.subtract(current_lines)
-    added: list[str] = []
-    for line in current_lines:
-        if added_counts[line] > 0:
-            added_counts[line] -= 1
-            added.append(line)
-    removed: list[str] = []
-    for line in previous_lines:
-        if removed_counts[line] > 0:
-            removed_counts[line] -= 1
-            removed.append(line)
-    return added, removed
+
+def _moved_lines(current: Sequence[str], previous: Sequence[str]) -> list[str]:
+    """List shared lines whose position changed, in place of each other."""
+    changed = {
+        index
+        for index, pair in enumerate(zip(previous, current, strict=True))
+        if pair[0] != pair[1]
+    }
+    body: list[str] = []
+    for index in sorted(changed):
+        if index > 0 and index - 1 not in changed:
+            body.append(f" {current[index - 1]}")
+        body.extend((f"-{previous[index]}", f"+{current[index]}"))
+    return body
 
 
 def line_set_diff(
@@ -2508,34 +2515,26 @@ def line_set_diff(
     """Render the line-set difference as a bounded, position-free diff.
 
     Removed and added lines alternate, so a bound reached early still keeps
-    both sides of a large replacement. A pure reordering (the same lines in
-    another order) has no line-set difference; its moved lines are listed by
-    position instead, so the change stays visible.
+    both sides of a large replacement. Lines both versions share but in
+    another order (a swapped price) have no line-set difference; they are
+    listed by position in a separate reorder section, so the change stays
+    visible even alongside added or removed lines.
     """
-    added, removed = line_set_changes(current_lines, previous_lines)
-    notice = LINE_SET_DIFF_NOTICE
+    added, current_shared = _split_line_set(current_lines, previous_lines)
+    removed, previous_shared = _split_line_set(previous_lines, current_lines)
     body: list[str] = []
     if added or removed:
+        body.append(f"@@ {LINE_SET_DIFF_NOTICE} @@")
         for index in range(max(len(added), len(removed))):
             if index < len(removed):
                 body.append(f"-{removed[index]}")
             if index < len(added):
                 body.append(f"+{added[index]}")
-    else:
-        notice = REORDER_DIFF_NOTICE
-        changed = {
-            index
-            for index, pair in enumerate(
-                zip(previous_lines, current_lines, strict=True)
-            )
-            if pair[0] != pair[1]
-        }
-        for index in sorted(changed):
-            if index > 0 and index - 1 not in changed:
-                body.append(f" {current_lines[index - 1]}")
-            body.extend((f"-{previous_lines[index]}", f"+{current_lines[index]}"))
+    moved = _moved_lines(current_shared, previous_shared)
+    if moved or not body:
+        body.extend((f"@@ {REORDER_DIFF_NOTICE} @@", *moved))
     rendered, _ = _bounded_lines(
-        ["--- previous", "+++ current", f"@@ {notice} @@", *body],
+        ["--- previous", "+++ current", *body],
         max_diff_lines=max_diff_lines,
         max_diff_bytes=max_diff_bytes,
     )

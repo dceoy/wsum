@@ -245,13 +245,14 @@ def test_later_check_supersedes_or_removes_open_targets(tmp_path: Path) -> None:
         ids[_B]: {"action": "removed"},
         ids[_GAMMA]: {"action": "review"},
     }
+    # Discarding drops the change undecided, so coverage must not claim it.
     workspace.discard_pending(tmp_path, ids[_GAMMA])
     closed = close_run(tmp_path, run_id=first)
     assert closed["report_path"] is None
-    assert [
-        item["action"]
+    assert {
+        str(item["target_id"]): item["action"]
         for item in cast("list[dict[str, object]]", closed["not_observed"])
-    ] == ["superseded", "removed"]
+    } == {ids[_A]: "superseded", ids[_B]: "removed", ids[_GAMMA]: "discarded"}
 
 
 def test_close_run_without_manifest_or_report(tmp_path: Path) -> None:
@@ -1319,6 +1320,31 @@ def _linked_review(tmp_path: Path, documents: list[dict[str, str]]) -> tuple[str
     return target_id, str(review["revision"])
 
 
+def test_unreadable_child_review_is_kept_or_reported_as_discarded(
+    tmp_path: Path,
+) -> None:
+    target_id, _ = _linked_review(tmp_path, [{"url": _B, "error": "HTTP 404"}])
+    run_id = str(workspace._read_pending(_state(tmp_path), target_id)["run_id"])
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    # A later check keeps the pending candidate instead of refetching a page
+    # that may have reverted, and the run cannot close without a decision.
+    later = check(tmp_path, targets, agent_fetch=True)
+    outcomes = cast("list[dict[str, object]]", later["targets"])
+    assert [item["action"] for item in outcomes] == ["review"]
+    assert close_run(tmp_path, run_id=run_id)["action"] == "run_incomplete"
+    # Discarding drops the only captured copy undecided: coverage says so.
+    workspace.discard_pending(tmp_path, target_id)
+    closed = close_run(tmp_path, run_id=run_id)
+    assert closed["not_observed"] == [
+        {
+            "target_id": target_id,
+            "name": "Alpha",
+            "action": "discarded",
+            "reason": "the review was discarded undecided; its change was not reported",
+        }
+    ]
+
+
 def test_failed_child_needs_its_own_acknowledgement(tmp_path: Path) -> None:
     target_id, revision = _linked_review(tmp_path, [{"url": _B, "error": "HTTP 404"}])
     decision: dict[str, object] = {
@@ -1557,6 +1583,30 @@ def test_price_swap_inside_long_shared_boilerplate_is_quotable(filler: int) -> N
     _evidence(["$7", "Removed: $7"], new, old)
     with pytest.raises(WorkspaceError, match="is not added text"):
         _evidence(["$9"], new, old)
+
+
+def test_swap_beside_another_edit_on_a_large_page_stays_quotable() -> None:
+    boilerplate = " ".join(f"term{index}" for index in range(400))
+
+    def page(first: str, second: str, date: str) -> str:
+        rows = [f"row {index}" for index in range(5000)]
+        rows[0] = f"Updated {date}"
+        rows[10:13] = [boilerplate, first, boilerplate]
+        rows[4990:4993] = [boilerplate, second, boilerplate]
+        return "\n".join(rows) + "\n"
+
+    old, new = page("$5", "$7", "May"), page("$7", "$5", "June")
+    diff = str(monitor.compare_text(new, old, max_diff_lines=50)["diff"])
+    # The swapped lines cancel out of the line set, so they are listed by
+    # position in their own section instead of vanishing from the diff.
+    assert (
+        f"@@ {monitor.LINE_SET_DIFF_NOTICE} @@\n-Updated May\n+Updated June\n" in diff
+    )
+    assert f"@@ {monitor.REORDER_DIFF_NOTICE} @@\n {boilerplate}\n-$5\n+$7" in diff
+    _evidence(["$7", "Removed: $7", "Updated June"], new, old, diff)
+    for excerpt in ("$9", "row 100", "term0 term1"):
+        with pytest.raises(WorkspaceError, match="is not added text"):
+            _evidence([excerpt], new, old, diff)
 
 
 def test_report_and_linked_text_never_match_inside_a_longer_number() -> None:

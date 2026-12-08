@@ -47,6 +47,7 @@ _LEGACY_RUN_SCHEMA = "wsum.run/1"
 _MAX_RUN_MANIFEST_BYTES = 4 * 1024 * 1024
 _OBSERVED_OUTCOMES = frozenset({"baseline_created", "unchanged", "review"})
 _UNOBSERVED_OUTCOMES = frozenset({
+    "discarded",
     "error",
     "fetch_incomplete",
     "removed",
@@ -2535,17 +2536,14 @@ def _complete_decision(
     return cleanup
 
 
-def _retract_uncommitted_section(state: Path, target_id: str) -> None:
+def _retract_uncommitted_section(state: Path, pending: Mapping[str, object]) -> None:
     """Remove a section an earlier version wrote before its baseline advanced.
 
     Earlier versions wrote the report before promoting and recording the
     decision, so an interruption left a section no decision backs. Once the
     baseline advanced, that decision is committed and its section stays.
     """
-    paths = _existing_pending_paths(state, target_id)
-    if paths is None or _optional_lstat(paths[0], "pending decision") is None:
-        return
-    pending = _read_pending(state, target_id)
+    target_id = str(pending["target_id"])
     snapshot = _read_snapshot(state / "snapshots" / f"{target_id}.txt")
     if (
         snapshot is not None
@@ -2555,10 +2553,35 @@ def _retract_uncommitted_section(state: Path, target_id: str) -> None:
     _remove_report_section(state.parent.parent, str(pending["run_id"]), target_id)
 
 
+def _record_discarded_review(state: Path, pending: Mapping[str, object]) -> None:
+    """Mark a discarded review's change as not observed by its open run.
+
+    A review counts as an observation, but discarding it drops the only
+    captured copy of the change undecided; if the page reverts, no later
+    check sees it. The run's coverage then names the target instead of
+    reading as complete.
+    """
+    manifest = _read_run_manifest(state, str(pending["run_id"]))
+    entry = None if manifest is None else manifest["targets"].get(pending["target_id"])
+    outcome = None if entry is None else cast("dict[str, str] | None", entry["outcome"])
+    if entry is None or outcome is None or outcome["action"] != "review":
+        return
+    entry["outcome"] = {
+        **outcome,
+        "action": "discarded",
+        "reason": "the review was discarded undecided; its change was not reported",
+    }
+    _write_run_manifest(state, cast("dict[str, Any]", manifest))
+
+
 def _discard_pending(state: Path, target_id: str) -> None:
     target_id = _validate_target_id(target_id)
     _recover_pending(state, target_id)
-    _retract_uncommitted_section(state, target_id)
+    paths = _existing_pending_paths(state, target_id)
+    if paths is not None and _optional_lstat(paths[0], "pending decision") is not None:
+        pending = _read_pending(state, target_id)
+        _record_discarded_review(state, pending)
+        _retract_uncommitted_section(state, pending)
     record = {
         "kind": "cleanup",
         "material": None,
@@ -3825,15 +3848,19 @@ def _diff_groups(diff: str) -> list[tuple[str, str]]:
 
     Consecutive changed lines form one change, and a removed line after an
     added one starts the next, so the moved-line pairs of a reorder listing
-    stay separate. A line-set listing has no positions: it is one change.
+    stay separate. A line-set section has no positions: it is one change.
     """
-    positional = monitor.LINE_SET_DIFF_NOTICE not in diff
+    positional = True
     groups: list[tuple[list[str], list[str]]] = []
     current: tuple[list[str], list[str]] | None = None
     for line in diff.splitlines():
+        if line.startswith("@@"):
+            positional = monitor.LINE_SET_DIFF_NOTICE not in line
+            current = None
+            continue
         if line in {"--- previous", "+++ current"} or line[:1] not in {"+", "-"}:
-            if positional:
-                current = None
+            # Context ends a change; a line-set section has no context lines.
+            current = None
             continue
         if current is None or (positional and line[0] == "-" and current[0]):
             current = ([], [])
