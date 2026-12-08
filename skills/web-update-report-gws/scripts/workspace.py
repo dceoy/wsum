@@ -50,10 +50,12 @@ _UNOBSERVED_OUTCOMES = frozenset({
     "snapshot_conflict",
     "superseded",
 })
+_HANDED_OFF_OUTCOMES = frozenset({"removed", "superseded"})
 _MAX_OUTCOME_REASON_CHARS = 500
 _FETCH_FIDELITIES = ("verbatim", "partial")
 _MAX_EVIDENCE_EXCERPTS = 20
 _MAX_EVIDENCE_CHARS = 2_000
+_REMOVED_PREFIX = "Removed: "
 _COVERAGE_START = "<!-- wsum:coverage:start -->"
 _COVERAGE_END = "<!-- wsum:coverage:end -->"
 _REPORT_DIR = "report"
@@ -861,11 +863,25 @@ def _register_baseline(state: Path, target_id: str) -> None:
     )
 
 
+def _observed_baseline(state: Path, target_id: str) -> bool:
+    """Return whether the observation record bound a promoted baseline.
+
+    ``baseline_sha256`` is written only after it matched a promoted snapshot,
+    so it proves a baseline existed even in workspaces that predate the
+    registry. An unreadable auxiliary record proves nothing.
+    """
+    try:
+        record = _load_observation(state, target_id)
+    except WorkspaceError:
+        return False
+    return record["baseline_sha256"] is not None
+
+
 def _require_baseline_integrity(state: Path, target_id: str, previous: Path) -> None:
     """Adopt an existing snapshot or refuse a lost accepted baseline."""
     if _read_snapshot(previous) is not None:
         _register_baseline(state, target_id)
-    elif _baseline_registered(state, target_id):
+    elif _baseline_registered(state, target_id) or _observed_baseline(state, target_id):
         raise WorkspaceError(
             "accepted baseline snapshot is missing; restore the workspace "
             "instead of creating a new first baseline"
@@ -986,7 +1002,7 @@ def _reconcile_open_runs(
             elif target_id in rechecked_ids:
                 entry["outcome"] = {
                     "action": "superseded",
-                    "reason": f"observed by run {run_id}",
+                    "reason": f"requested again by run {run_id}",
                 }
                 changed = True
         if changed:
@@ -1006,6 +1022,11 @@ def _run_target_entry(
     entry = manifest["targets"].get(target_id)
     if entry is None:
         raise WorkspaceError("target was not requested by this run")
+    outcome = entry["outcome"]
+    if outcome is not None and outcome["action"] in _HANDED_OFF_OUTCOMES:
+        raise WorkspaceError(
+            f"target is {outcome['action']} in this run; use the newest run_id"
+        )
     return manifest, entry
 
 
@@ -1052,7 +1073,28 @@ def record_failure(
     }
 
 
-def _coverage_section(not_observed: Sequence[Mapping[str, object]]) -> str:
+def _coverage_section(
+    not_observed: Sequence[Mapping[str, object]] | None, requested: int = 0
+) -> str:
+    """Render the run's coverage; ``None`` means it was never recorded."""
+    if not_observed is None:
+        body = [
+            "## Run coverage not recorded",
+            "",
+            (
+                "This run predates run tracking, so which targets it observed "
+                "is unknown; targets missing from this report may not have "
+                "been checked."
+            ),
+        ]
+        return "\n".join([_COVERAGE_START, *body, _COVERAGE_END])
+    if not not_observed:
+        body = [
+            "## Run coverage",
+            "",
+            f"All {requested} targets this run requested were observed.",
+        ]
+        return "\n".join([_COVERAGE_START, *body, _COVERAGE_END])
     lines = [
         _COVERAGE_START,
         "## Targets not observed in this run",
@@ -1137,15 +1179,26 @@ def close_run(workspace: str | Path, *, run_id: str) -> dict[str, object]:
         for tid, entry in sorted(targets.items())
         if entry["outcome"]["action"] in _UNOBSERVED_OUTCOMES
     ]
+    existing = _read_optional_report(_report_path(_report_dir(root), run_id))
+    coverage = "recorded"
+    if manifest is not None:
+        section = _coverage_section(not_observed, len(targets))
+    elif existing is not None and _COVERAGE_START.encode() not in existing:
+        # No manifest and no coverage: a run from before run tracking. Say so
+        # instead of presenting the report as complete coverage.
+        section = _coverage_section(None)
+        coverage = "unrecorded"
+    else:
+        section = None
+        if existing is None:
+            coverage = "none"
     report_path = (
-        _write_coverage(root, run_id, _coverage_section(not_observed))
-        if not_observed
+        _write_coverage(root, run_id, section)
+        if section is not None
         else None
+        if existing is None
+        else str(_report_dir(root) / f"{run_id}.md")
     )
-    if report_path is None:
-        candidate = _report_dir(root) / f"{run_id}.md"
-        if _read_optional_report(_report_path(_report_dir(root), run_id)) is not None:
-            report_path = str(candidate)
     if manifest is not None:
         # Closing removes the manifest: the report already carries its
         # coverage, ingest rejects a run without one, and retained manifests
@@ -1154,6 +1207,7 @@ def close_run(workspace: str | Path, *, run_id: str) -> dict[str, object]:
     return {
         "action": "run_closed",
         "run_id": run_id,
+        "coverage": coverage,
         "not_observed": not_observed,
         "report_path": report_path,
     }
@@ -1498,8 +1552,9 @@ def _follow_added_links(  # ruff: ignore[too-many-locals, too-many-statements]
 def _read_agent_linked_documents(path: Path) -> dict[str, dict[str, object]]:
     """Read the host agent's manifest of linked documents it fetched.
 
-    The manifest is a JSON array of ``{"url", "input", "content_type"}``
-    objects (optionally with ``source_url`` and a ``links`` JSON-array path)
+    The manifest is a JSON array of ``{"url", "input", "content_type",
+    "fidelity"}`` objects (optionally with ``source_url`` and a ``links``
+    JSON-array path)
     or ``{"url", "error"}`` objects for URLs the agent could not fetch.
     """
     try:
@@ -1520,12 +1575,16 @@ def _read_agent_linked_documents(path: Path) -> dict[str, dict[str, object]]:
             raise WorkspaceError("--linked-documents entry is invalid")
         entry = cast("dict[str, object]", raw)
         keys = set(entry)
-        if not (
-            keys == {"url", "error"}
-            or {"url", "input", "content_type"}
-            <= keys
-            <= {"url", "input", "content_type", "source_url", "links"}
-        ) or not all(isinstance(item, str) for item in entry.values()):
+        if (
+            not (
+                keys == {"url", "error"}
+                or {"url", "input", "content_type", "fidelity"}
+                <= keys
+                <= {"url", "input", "content_type", "fidelity", "source_url", "links"}
+            )
+            or not all(isinstance(item, str) for item in entry.values())
+            or entry.get("fidelity", "verbatim") not in _FETCH_FIDELITIES
+        ):
             raise WorkspaceError("--linked-documents entry is invalid")
         url = _validate_url(str(entry["url"]))
         if url in documents:
@@ -1544,6 +1603,10 @@ def _agent_linked_document(
     """Read one agent-fetched linked document and its optional link list."""
     if "error" in supplied:
         message = f"agent fetch failed: {supplied['error']}"[:_MAX_AGENT_ERROR_CHARS]
+        raise monitor.MonitorError(message)
+    if supplied["fidelity"] != "verbatim":
+        # A summarized child is not source text and must never be quotable.
+        message = "agent fetch was partial (summarized or truncated)"
         raise monitor.MonitorError(message)
     try:
         source_url = _validate_url(str(supplied.get("source_url", url)))
@@ -3559,38 +3622,65 @@ def _evidence_text(text: str) -> str:
     return " ".join(re.sub(r"(?m)^[ \t]*(?:>[ \t]?)+", "", text).split())
 
 
-def _retained_evidence(pending: Mapping[str, object]) -> str:
-    """Return the changed diff lines and linked-document text a review retained."""
-    parts = [
-        line[1:]
+def _retained_evidence(
+    pending: Mapping[str, object], candidate: bytes, baseline: bytes | None
+) -> tuple[str, str]:
+    """Return normalized (added, removed) evidence a review retained.
+
+    Added evidence is the diff's ``+`` lines plus linked-document text;
+    removed evidence is its ``-`` lines. When the diff retained no changed
+    line at all (omitted for size), the candidate and baseline texts stand in
+    so a confirmed change can still be finalized with exact quotes.
+    """
+    lines = [
+        line
         for line in str(pending["diff"]).splitlines()
         if line[:1] in {"+", "-"} and not line.startswith(("+++", "---"))
     ]
+    if lines:
+        added = [line[1:] for line in lines if line[0] == "+"]
+        removed = [line[1:] for line in lines if line[0] == "-"]
+    else:
+        added = [candidate.decode("utf-8")]
+        removed = [] if baseline is None else [baseline.decode("utf-8")]
     link_review = pending.get("link_review")
     if isinstance(link_review, Mapping):
         documents = cast("Mapping[str, object]", link_review)["documents"]
-        parts.extend(
+        added.extend(
             str(document["text"])
             for document in cast("list[Mapping[str, object]]", documents)
             if "text" in document
         )
-    return _evidence_text("\n".join(parts))
+    return _evidence_text("\n".join(added)), _evidence_text("\n".join(removed))
 
 
 def _check_report_evidence(
-    pending: Mapping[str, object], report: str, evidence: Sequence[str]
+    pending: Mapping[str, object],
+    report: str,
+    evidence: Sequence[str],
+    *,
+    candidate: bytes,
+    baseline: bytes | None,
 ) -> None:
-    """Bind a material report to its source URL and retained evidence."""
+    """Bind a material report to its source URL and retained evidence.
+
+    An excerpt must come from added text (or linked documents). Removed text
+    is quoted as ``Removed: <excerpt>``, both in ``evidence`` and in the
+    report, so old wording cannot be presented as the new state.
+    """
     if str(pending["url"]) not in report:
         raise WorkspaceError("material report must cite the monitored URL")
-    retained = _retained_evidence(pending)
+    added, removed = _retained_evidence(pending, candidate, baseline)
     quoted = _evidence_text(report)
     for index, excerpt in enumerate(evidence, start=1):
         normalized = _evidence_text(excerpt)
-        if normalized not in retained:
+        is_removed = normalized.startswith(_REMOVED_PREFIX)
+        source = removed if is_removed else added
+        text = normalized[len(_REMOVED_PREFIX) :] if is_removed else normalized
+        if not text or text not in source:
+            side = "removed" if is_removed else "added"
             raise WorkspaceError(
-                f"evidence excerpt {index} is not in the retained diff or linked "
-                "documents"
+                f"evidence excerpt {index} is not in the review's {side} text"
             )
         if normalized not in quoted:
             raise WorkspaceError(f"report must quote evidence excerpt {index}")
@@ -3720,7 +3810,13 @@ def finalize(
     if pending["diff_truncated"] is True and not material:
         return {"action": "manual_review_required", "target_id": target_id}
     if report is not None:
-        _check_report_evidence(pending, report, evidence)
+        _check_report_evidence(
+            pending,
+            report,
+            evidence,
+            candidate=_read_text_bytes(_candidate_path(state, target_id), "candidate"),
+            baseline=_read_snapshot(state / "snapshots" / f"{target_id}.txt"),
+        )
 
     if archive_evidence and report is not None:
         return _prepare_archive(root, state, target_id, report, targets)

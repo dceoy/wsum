@@ -601,8 +601,9 @@ def _read_navigation_links(path: Path | None) -> list[str]:  # pyright: ignore[r
 def _read_navigation_entries(path: Path | None) -> list[tuple[str, str | None]]:
     """Read a bounded JSON array of navigation URLs with optional link labels.
 
-    Each entry is an absolute HTTP(S) URL or ``{"url": ..., "text": ...}``.
-    A label binds the destination to the visible link text, so swapping the
+    Each entry is an absolute HTTP(S) URL or ``{"url": ..., "text": ...}``,
+    listed in page order. A label binds the destination to the visible link
+    text (and, for repeated text, to its occurrence), so swapping the
     destinations of two labelled links is a change, not a reordering.
     """
     if path is None:
@@ -622,11 +623,20 @@ def _read_navigation_entries(path: Path | None) -> list[tuple[str, str | None]]:
 
     entries: list[tuple[str, str | None]] = []
     seen: set[tuple[str, str | None]] = set()
+    occurrences: dict[str, int] = {}
     for item in items:
         entry = _navigation_entry(item)
-        if entry not in seen:
-            seen.add(entry)
-            entries.append(entry)
+        if entry in seen:
+            continue
+        seen.add(entry)
+        destination, label = entry
+        if label is not None:
+            # Repeated link text ("Download", "Download") is told apart by its
+            # order on the page, so swapping those destinations is a change.
+            occurrences[label] = occurrences.get(label, 0) + 1
+            if occurrences[label] > 1:
+                label = f"{label}\n#{occurrences[label]}"
+        entries.append((destination, label))
     return entries
 
 

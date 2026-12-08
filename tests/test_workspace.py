@@ -4676,6 +4676,14 @@ def test_finalize_checks_report_path_after_commit(
     monkeypatch.setattr(workspace, "_read_pending", lambda *_args: pending)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
     monkeypatch.setattr(
         workspace,
+        "_check_report_evidence",
+        lambda *_args, **_kwargs: None,  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    )
+    candidate = state / "pending" / "example" / "candidate.txt"
+    candidate.parent.mkdir(parents=True)
+    candidate.write_bytes(b"material update\n")
+    monkeypatch.setattr(
+        workspace,
         "_promote_snapshot",
         lambda *_args, **_kwargs: {"action": "snapshot_promoted"},  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
     )
@@ -6170,12 +6178,14 @@ def test_agent_mode_ingest_collects_linked_documents_from_the_agent(  # ruff: ig
         "url": child,
         "input": str(write("child.txt", "Release notes\n")),
         "content_type": "text/plain",
+        "fidelity": "verbatim",
         "links": str(write("child-links.json", [nested])),
     }
     broken_entry = {
         "url": broken,
         "input": str(write("broken.txt", "Signed\n")),
         "content_type": "text/plain",
+        "fidelity": "verbatim",
         "source_url": "https://cdn.example.com/a?token=abc",
     }
     gone_entry = {"url": gone, "error": "HTTP 404"}
@@ -6188,6 +6198,7 @@ def test_agent_mode_ingest_collects_linked_documents_from_the_agent(  # ruff: ig
         "url": nested,
         "input": str(write("nested.txt", "Details\n")),
         "content_type": "text/plain",
+        "fidelity": "verbatim",
         "source_url": nested,
     }
     review = ingest(page, links, [*entries, nested_entry])
@@ -6280,6 +6291,7 @@ def test_agent_text_linked_document_without_links_blocks_deeper_completeness(
         "url": child,
         "input": str(scratch / "child.txt"),
         "content_type": "text/plain; charset=utf-8",
+        "fidelity": "verbatim",
     }
     if entry_extra:
         entry["links"] = str(scratch / "child-links.json")

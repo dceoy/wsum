@@ -166,11 +166,14 @@ _DOC_FENCE_RE = re.compile(r"^[ \t]*(?:```|~~~).*$", re.MULTILINE)
 _DOC_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
 _DOC_LIST_MARKER_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+", re.MULTILINE)
 _DOC_QUOTE_RE = re.compile(r"^[ \t]*(?:>[ \t]?)+", re.MULTILINE)
-# Words keep a directly attached sign (``-5``, ``+5``, ``\u22125``, ``\u00b15``), and
-# percent and comparison symbols are tokens, so a reversed sign or operator
-# changes the comparison instead of disappearing with the punctuation.
+# Words keep a directly attached sign (``-5``, ``+5``, ``\u22125``, ``\u00b15``), a
+# sign before a currency amount (``-$5``) is its own token, and percent and
+# comparison symbols are tokens, so a reversed sign or operator changes the
+# comparison instead of disappearing with the punctuation.
 _DOC_TOKEN_RE = re.compile(
-    r"(?:[+\-\u2212\u00b1](?=\d))?[^\W_]+|[%<>=\u2264\u2265\u2260]"
+    r"(?:[+\-\u2212\u00b1](?=\d))?[^\W_]+"
+    r"|[+\-\u2212\u00b1](?=[$\u00a2-\u00a5\u20a0-\u20bf]\d)"
+    r"|[%<>=\u2264\u2265\u2260]"
 )
 
 

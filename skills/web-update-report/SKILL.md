@@ -91,7 +91,7 @@ Use the public `workspace.py` interface exclusively; never inspect or modify `in
      --workspace "$WORKSPACE" --targets "$TARGETS_CSV" finalize < "$DECISION_JSON"
    ```
 
-   The internal decision shape is `{"target_id":"…","revision":"…","material":true,"report":"## …\n…","evidence":["…"]}`; omit `report` and `evidence` for false. `evidence` lists 1–20 excerpts copied verbatim from the retained diff's changed lines or linked-document text; the report must contain the monitored URL and quote every excerpt, or `finalize` rejects the decision and the review stays pending. Keep temporary decision files outside the workspace and remove them afterward. The core promotes snapshots and aggregates sections into the original run's single canonical report. Respect recovery rules if an operation fails after promotion. Never edit canonical reports directly or re-finalize old revisions to add later research.
+   The internal decision shape is `{"target_id":"…","revision":"…","material":true,"report":"## …\n…","evidence":["…"]}`; omit `report` and `evidence` for false. `evidence` lists 1–20 excerpts copied verbatim from the retained diff's added lines or linked-document text (removed text as `Removed: <excerpt>`, quoted the same way); the report must contain the monitored URL and quote every excerpt, or `finalize` rejects the decision and the review stays pending. Keep temporary decision files outside the workspace and remove them afterward. The core promotes snapshots and aggregates sections into the original run's single canonical report. Respect recovery rules if an operation fails after promotion. Never edit canonical reports directly or re-finalize old revisions to add later research.
 
    For `manual_review_required`, leave the review pending and report incomplete evidence. For `snapshot_conflict`, discard only the stale transaction through `discard --target-id`, allowing a later check to refetch; do not replace revisions or overwrite baselines. Apply the wrapper handoff after every command, including conflict cleanup.
 
@@ -115,7 +115,7 @@ Research only after step 4 confirms a material change from a current validated p
 
 ### Observed changes
 
-> <Verbatim excerpt from the retained diff or linked document; repeat for each `evidence` item.>
+> <Verbatim excerpt from the retained diff or linked document (`Removed: …` for removed text); repeat for each `evidence` item.>
 
 - <What the monitored evidence showed; attribute unverified publisher claims.>
 

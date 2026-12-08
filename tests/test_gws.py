@@ -1414,3 +1414,14 @@ def test_drive_csv_cli_requires_size_metadata(
     gws.main()
     assert json.loads(capsys.readouterr().out) == {"target_groups": 1}
     assert dest.read_bytes() == source.read_bytes()
+
+
+def test_verify_doc_keeps_the_sign_before_a_currency_amount(tmp_path: Path) -> None:
+    canonical = tmp_path / "report.md"
+    canonical.write_text("> Fee changed by -$5 and +€3\n", encoding="utf-8")
+    exported = tmp_path / "export.md"
+    exported.write_text("> Fee changed by -$5 and +€3\n", encoding="utf-8")
+    assert gws.verify_doc(exported, canonical)["verified"] is True
+    exported.write_text("> Fee changed by $5 and +€3\n", encoding="utf-8")
+    with pytest.raises(gws.GwsError, match="differs from canonical report"):
+        gws.verify_doc(exported, canonical)

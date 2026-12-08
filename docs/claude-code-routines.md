@@ -163,8 +163,9 @@ files, and records them with core `ingest`; newly added links come back as
 lists, the baseline registry (a lost snapshot fails closed instead of
 re-baselining), run manifests with `record-failure` and `close-run` (a run
 publishes only when every requested target has an outcome, and its report
-lists targets it did not observe), and evidence-bound material decisions (the
-report must cite the monitored URL and quote excerpts from the retained diff).
+states its coverage, listing targets it did not observe), and evidence-bound
+material decisions (the report must cite the monitored URL and quote excerpts
+from the retained added text, with removed text quoted as `Removed: …`).
 
 **Not verified:** the environment's network-policy name (the lookup was not
 completed), scheduled Routines and unattended runs, Drive CSV and Drive

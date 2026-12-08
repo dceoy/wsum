@@ -192,7 +192,7 @@ silent success.
 
 **Covered by the test suite, not yet exercised live:** the `--fidelity`
 gate, `{"url","text"}` link labels, the baseline registry, run manifests with
-`record-failure` and `close-run` (including the not-observed report section),
+`record-failure` and `close-run` (including the managed coverage section),
 and evidence-bound material decisions. The `--fidelity` declaration is the
 agent's own judgement; the scripts cannot detect a paraphrase declared
 `verbatim`. Never change, disable, or work around the container's proxy or
@@ -207,20 +207,20 @@ root also bundles the core `scripts/workspace.py`. Every command prints one
 JSON object and exits 1 with `gws: <reason>` on failure. Keep all downloads,
 staging files and listings outside the workspace.
 
-| Command                                                                                                       | Purpose                                                                            |
-| ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `file-ref --file F`                                                                                           | Print `base64Content`, `sha256`, `size` for an upload.                             |
-| `verify-download --file F (--expected ORIG \| --sha256 H [--size N])`                                         | Byte-exact read-back check.                                                        |
-| `verify-doc --file EXPORT --expected REPORT`                                                                  | Readable-text check of a Google Doc copy (word, number, sign and operator tokens). |
-| `project (--sheet-csv C --sheet-values V \| --sheet-json \| --csv \| --drive-csv --drive-size N) --targets T` | Validate and project targets.                                                      |
-| `context --kind doc\|markdown --file F --output O [--drive-size N]`                                           | Normalize optional context.                                                        |
-| `folder-binding --file F --parent-id P --workspaces-id W --reports-id R [--create]`                           | Create or check the folder binding.                                                |
-| `snapshots --listing L`                                                                                       | Pick the active generation and plan retention.                                     |
-| `next-generation --listing L --expected E [--workspace W --committed C]`                                      | Guard the Drive identity and detect changes.                                       |
-| `pack --workspace W --generation G --out-dir D`                                                               | Write one immutable snapshot.                                                      |
-| `restore --snapshot S --name N --workspace W`                                                                 | Verify and restore a snapshot into a new directory.                                |
-| `ledger-validate --ledger L --reports-dir R`                                                                  | Validate delivery state.                                                           |
-| `ledger --ledger L --report R [--record]`                                                                     | Plan or record report delivery.                                                    |
+| Command                                                                                                       | Purpose                                                                                           |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `file-ref --file F`                                                                                           | Print `base64Content`, `sha256`, `size` for an upload.                                            |
+| `verify-download --file F (--expected ORIG \| --sha256 H [--size N])`                                         | Byte-exact read-back check.                                                                       |
+| `verify-doc --file EXPORT --expected REPORT`                                                                  | Readable-text check of a Google Doc copy (word, number, sign, currency-sign and operator tokens). |
+| `project (--sheet-csv C --sheet-values V \| --sheet-json \| --csv \| --drive-csv --drive-size N) --targets T` | Validate and project targets.                                                                     |
+| `context --kind doc\|markdown --file F --output O [--drive-size N]`                                           | Normalize optional context.                                                                       |
+| `folder-binding --file F --parent-id P --workspaces-id W --reports-id R [--create]`                           | Create or check the folder binding.                                                               |
+| `snapshots --listing L`                                                                                       | Pick the active generation and plan retention.                                                    |
+| `next-generation --listing L --expected E [--workspace W --committed C]`                                      | Guard the Drive identity and detect changes.                                                      |
+| `pack --workspace W --generation G --out-dir D`                                                               | Write one immutable snapshot.                                                                     |
+| `restore --snapshot S --name N --workspace W`                                                                 | Verify and restore a snapshot into a new directory.                                               |
+| `ledger-validate --ledger L --reports-dir R`                                                                  | Validate delivery state.                                                                          |
+| `ledger --ledger L --report R [--record]`                                                                     | Plan or record report delivery.                                                                   |
 
 After restore or initialization, validate the complete delivery ledger before
 projection, pending reconciliation, or any monitoring transition. Run this even
@@ -337,7 +337,8 @@ them, so an interrupted checkpoint leaves the previous commit intact.
 
 ### Persist after every state mutation
 
-After each core `pending`, `check`, `ingest`, `discard` and `finalize`, and
+After each core `pending`, `check`, `ingest`, `record-failure`, `discard`,
+`finalize` and `close-run`, and
 after initialization and ledger updates:
 
 1. Re-list `workspaces/` into `LISTING` and run:
@@ -628,7 +629,7 @@ Use the public `workspace.py` interface exclusively; never inspect or modify `in
      --workspace "$WORKSPACE" --targets "$TARGETS_CSV" finalize < "$DECISION_JSON"
    ```
 
-   The internal decision shape is `{"target_id":"…","revision":"…","material":true,"report":"## …\n…","evidence":["…"]}`; omit `report` and `evidence` for false. `evidence` lists 1–20 excerpts copied verbatim from the retained diff's changed lines or linked-document text; the report must contain the monitored URL and quote every excerpt, or `finalize` rejects the decision and the review stays pending. Keep temporary decision files outside the workspace and remove them afterward. The core promotes snapshots and aggregates sections into the original run's single canonical report. Respect recovery rules if an operation fails after promotion. Never edit canonical reports directly or re-finalize old revisions to add later research.
+   The internal decision shape is `{"target_id":"…","revision":"…","material":true,"report":"## …\n…","evidence":["…"]}`; omit `report` and `evidence` for false. `evidence` lists 1–20 excerpts copied verbatim from the retained diff's added lines or linked-document text (removed text as `Removed: <excerpt>`, quoted the same way); the report must contain the monitored URL and quote every excerpt, or `finalize` rejects the decision and the review stays pending. Keep temporary decision files outside the workspace and remove them afterward. The core promotes snapshots and aggregates sections into the original run's single canonical report. Respect recovery rules if an operation fails after promotion. Never edit canonical reports directly or re-finalize old revisions to add later research.
 
    For `manual_review_required`, leave the review pending and report incomplete evidence. For `snapshot_conflict`, discard only the stale transaction through `discard --target-id`, allowing a later check to refetch; do not replace revisions or overwrite baselines. Apply the persistence handoff after every command, including conflict cleanup.
 
@@ -652,7 +653,7 @@ Research only after step 4 confirms a material change from a current validated p
 
 ### Observed changes
 
-> <Verbatim excerpt from the retained diff or linked document; repeat for each `evidence` item.>
+> <Verbatim excerpt from the retained diff or linked document (`Removed: …` for removed text); repeat for each `evidence` item.>
 
 - <What the monitored evidence showed; attribute unverified publisher claims.>
 

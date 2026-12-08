@@ -241,7 +241,7 @@ def test_later_check_supersedes_or_removes_open_targets(tmp_path: Path) -> None:
 
     # The pending review keeps the first run open, so its outcomes stay visible.
     assert _outcomes(tmp_path, first) == {
-        ids[_A]: {"action": "superseded", "reason": f"observed by run {second}"},
+        ids[_A]: {"action": "superseded", "reason": f"requested again by run {second}"},
         ids[_B]: {"action": "removed"},
         ids[_GAMMA]: {"action": "review"},
     }
@@ -260,6 +260,7 @@ def test_close_run_without_manifest_or_report(tmp_path: Path) -> None:
     assert result == {
         "action": "run_closed",
         "run_id": "20261001T000000Z-deadbeef",
+        "coverage": "none",
         "not_observed": [],
         "report_path": None,
     }
@@ -599,7 +600,11 @@ def _review(root: Path) -> tuple[str, str]:
     ("report", "evidence", "message"),
     [
         ("## A\n\nThe limit increased to 15.\n", ["Limit is 5."], "cite"),
-        (f"## A\n\n{_A}\n\n> Limit is 15.\n", ["Limit is 15."], "not in the retained"),
+        (
+            f"## A\n\n{_A}\n\n> Limit is 15.\n",
+            ["Limit is 15."],
+            "not in the review's added text",
+        ),
         (f"## A\n\n{_A} limit increased.\n", ["Limit is 5."], "must quote"),
     ],
 )
@@ -681,10 +686,20 @@ def test_linked_document_text_counts_as_evidence() -> None:
         },
     }
     workspace._check_report_evidence(
-        pending, f"## A\n\n{_A}\n\n> Release notes for v2\n", ["Release notes for v2"]
+        pending,
+        f"## A\n\n{_A}\n\n> Release notes for v2\n",
+        ["Release notes for v2"],
+        candidate=b"context\n",
+        baseline=b"context\n",
     )
-    with pytest.raises(WorkspaceError, match="not in the retained"):
-        workspace._check_report_evidence(pending, f"{_A} context", ["context"])
+    with pytest.raises(WorkspaceError, match="not in the review's added text"):
+        workspace._check_report_evidence(
+            pending,
+            f"{_A} context",
+            ["context"],
+            candidate=b"context\n",
+            baseline=b"context\n",
+        )
 
 
 def test_report_fsync_failure_after_coverage_write(
@@ -814,3 +829,116 @@ def test_check_closes_resolved_runs_without_reports(tmp_path: Path) -> None:
     assert [path.name for path in runs.iterdir()] == [f"{run_id}.json"]
     _check(tmp_path, targets)
     assert len(list(runs.iterdir())) == 1
+
+
+# --- Review 6240077097 follow-ups ---
+
+
+def test_handed_off_target_rejects_ingest_into_the_old_run(tmp_path: Path) -> None:
+    targets = _targets(tmp_path)
+    ids = _ids(targets)
+    _baselines(tmp_path, targets)
+    first = _check(tmp_path, targets)
+    # A pending review keeps the first run open after the next check.
+    assert (
+        _ingest(tmp_path, targets, ids[_B], first, "Limit is 5.\n")["action"]
+        == "review"
+    )
+    second = _check(tmp_path, targets)
+    with pytest.raises(WorkspaceError, match="superseded in this run"):
+        _ingest(tmp_path, targets, ids[_A], first, "Limit is 5.\n")
+    unchanged = _ingest(tmp_path, targets, ids[_A], second, "Limit is 10.\n")
+    assert unchanged["action"] == "unchanged"
+
+
+def test_close_run_marks_a_legacy_report_as_unrecorded(tmp_path: Path) -> None:
+    _state(tmp_path).mkdir(parents=True)
+    report_dir = tmp_path / "output" / "report"
+    report_dir.mkdir(parents=True)
+    report = report_dir / "20261001T000000Z-deadbeef.md"
+    report.write_text("# Report\n")
+    result = close_run(tmp_path, run_id="20261001T000000Z-deadbeef")
+    assert result["coverage"] == "unrecorded"
+    assert "## Run coverage not recorded" in report.read_text()
+    again = close_run(tmp_path, run_id="20261001T000000Z-deadbeef")
+    assert again["coverage"] == "recorded"
+
+
+def test_all_observed_coverage_is_stated() -> None:
+    section = workspace._coverage_section([], 3)
+    assert "All 3 targets this run requested were observed." in section
+
+
+def test_partial_linked_document_is_not_quotable() -> None:
+    with pytest.raises(monitor.MonitorError, match="partial"):
+        workspace._agent_linked_document(
+            _B,
+            {
+                "url": _B,
+                "input": "x",
+                "content_type": "text/plain",
+                "fidelity": "partial",
+            },
+            max_bytes=1024,
+            links=None,
+        )
+
+
+def test_removed_text_must_be_quoted_with_prefix() -> None:
+    pending = {"url": _A, "diff": "--- previous\n+++ current\n-Old limit\n+New limit"}
+    report = f"{_A}\n\n> Removed: Old limit\n\n> New limit\n"
+    workspace._check_report_evidence(
+        pending,
+        report,
+        ["Removed: Old limit", "New limit"],
+        candidate=b"New limit\n",
+        baseline=b"Old limit\n",
+    )
+    with pytest.raises(WorkspaceError, match="not in the review's added text"):
+        workspace._check_report_evidence(
+            pending, f"{_A} Old limit", ["Old limit"], candidate=b"", baseline=None
+        )
+    with pytest.raises(WorkspaceError, match="not in the review's removed text"):
+        workspace._check_report_evidence(
+            pending,
+            f"{_A} Removed: New limit",
+            ["Removed: New limit"],
+            candidate=b"",
+            baseline=None,
+        )
+
+
+def test_omitted_diff_falls_back_to_candidate_and_baseline() -> None:
+    pending = {"url": _A, "diff": "(diff omitted: too large)"}
+    report = f"{_A}\n\n> Limit is 5.\n\n> Removed: Limit is 10.\n"
+    workspace._check_report_evidence(
+        pending,
+        report,
+        ["Limit is 5.", "Removed: Limit is 10."],
+        candidate=b"Limit is 5.\n",
+        baseline=b"Limit is 10.\n",
+    )
+    with pytest.raises(WorkspaceError, match="removed text"):
+        workspace._check_report_evidence(
+            pending,
+            report,
+            ["Removed: Limit is 10."],
+            candidate=b"Limit is 5.\n",
+            baseline=None,
+        )
+
+
+def test_repeated_link_labels_are_bound_to_their_occurrence(tmp_path: Path) -> None:
+    path = tmp_path / "links.json"
+    path.write_text(
+        json.dumps([
+            {"url": "https://a.example/one", "text": "Download"},
+            {"url": "https://a.example/two", "text": "Download"},
+        ]),
+        encoding="utf-8",
+    )
+    entries = monitor._read_navigation_entries(path)
+    assert entries == [
+        ("https://a.example/one", "Download"),
+        ("https://a.example/two", "Download\n#2"),
+    ]
