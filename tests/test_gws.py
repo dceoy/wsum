@@ -3,18 +3,20 @@
 # These tests intentionally exercise a private helper's observable behavior.
 # pyright: reportPrivateUsage=false
 
-import base64
+import gzip
 import hashlib
+import io
 import json
 import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
-from typing import TypedDict, cast
+from typing import Any
 
 import gws
 import pytest
+import workspace
 
 GENERATION = "20261009T000000Z"
 
@@ -22,34 +24,153 @@ GENERATION = "20261009T000000Z"
 def _workspace(tmp_path: Path) -> Path:
     ws = tmp_path / "workspace"
     (ws / "output/report").mkdir(parents=True)
-    (ws / "internal/state").mkdir(parents=True)
+    (ws / "internal/state/snapshots").mkdir(parents=True)
     (ws / "internal/gws").mkdir()
     (ws / "internal/gws/delivery.json").write_text('{"version":1,"reports":{}}')
-    (ws / "output/report/demo.md").write_bytes("é\r\n報告".encode())
-    (ws / "internal/state/snapshot.txt").write_bytes(b"\xef\xbb\xbfbaseline\n")
+    (ws / "output/report/demo.md").write_bytes("é\r\n報告\tno final newline".encode())
+    (ws / "internal/state/snapshots/page.txt").write_bytes(b"\xef\xbb\xbfbaseline\n")
     return ws
 
 
-def test_json_pack_deterministic_and_rejects_overwrite(tmp_path: Path) -> None:
+def _gzip(payload: object) -> bytes:
+    buffer = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0) as stream:
+        stream.write(json.dumps(payload).encode())
+    return buffer.getvalue()
+
+
+def _named(
+    tmp_path: Path, content: bytes, generation: str = GENERATION
+) -> tuple[Path, str]:
+    name = f"workspace-{generation}-{hashlib.sha256(content).hexdigest()}.json.gz"
+    path = tmp_path / "download" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path, name
+
+
+def _item(path: str, text: str = "x", **extra: object) -> dict[str, object]:
+    raw = text.encode()
+    return {
+        "path": path,
+        "size": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "text": text,
+        **extra,
+    }
+
+
+def _state(
+    files: list[dict[str, object]], generation: str = GENERATION
+) -> dict[str, object]:
+    return {"format": gws.SNAPSHOT_FORMAT, "generation": generation, "files": files}
+
+
+def test_pack_is_deterministic_and_named_by_digest(tmp_path: Path) -> None:
     ws = _workspace(tmp_path)
-    first, second = tmp_path / "first", tmp_path / "second"
-    gws.json_pack(ws, first, GENERATION)
-    gws.json_pack(ws, second, GENERATION)
-    for file in first.rglob("*"):
-        if file.is_file():
-            assert file.read_bytes() == (second / file.relative_to(first)).read_bytes()
+    first = gws.pack(ws, GENERATION, tmp_path / "a")
+    second = gws.pack(ws, GENERATION, tmp_path / "b")
+    content = Path(first["path"]).read_bytes()
+    assert content == Path(second["path"]).read_bytes()
+    assert first["name"] == f"workspace-{GENERATION}-{first['sha256']}.json.gz"
+    assert first["sha256"] == hashlib.sha256(content).hexdigest()
+    assert first["base64Content"] == f"sha256:{first['sha256']}:{first['path']}"
     with pytest.raises(gws.GwsError, match="overwrite"):
-        gws.json_pack(ws, first, GENERATION)
+        gws.pack(ws, GENERATION, tmp_path / "a")
+
+
+def test_pack_restore_roundtrip_is_byte_exact(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path)
+    page = ws / "internal/state/snapshots/page.txt"
+    os.utime(page, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+    packed = gws.pack(ws, GENERATION, tmp_path / "stage")
+    restored = tmp_path / "restored"
+    result = gws.restore(Path(packed["path"]), packed["name"], restored)
+    assert result == {
+        "generation": GENERATION,
+        "file_count": 3,
+        "sha256": packed["sha256"],
+    }
+    for path in ws.rglob("*"):
+        if path.is_file():
+            twin = restored / path.relative_to(ws)
+            assert twin.read_bytes() == path.read_bytes()
+    assert (restored / "internal/state/snapshots/page.txt").stat().st_mtime_ns == (
+        1_700_000_000_123_456_789
+    )
+    assert not gws.workspace_changed(restored, Path(packed["path"]), packed["name"])
+    (restored / "output/report/demo.md").write_text("changed")
+    assert gws.workspace_changed(restored, Path(packed["path"]), packed["name"])
+    with pytest.raises(gws.GwsError, match="must not exist"):
+        gws.restore(Path(packed["path"]), packed["name"], restored)
+
+
+def test_pack_ignores_transient_files_and_detects_mtime_change(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path)
+    (ws / "internal/.tmp-partial").write_text("x")
+    (ws / "internal/.lock.tmp").write_text("x")
+    packed = gws.pack(ws, GENERATION, tmp_path / "stage")
+    assert not gws.workspace_changed(ws, Path(packed["path"]), packed["name"])
+    page = ws / "internal/state/snapshots/page.txt"
+    os.utime(page, ns=(1, 1))
+    assert gws.workspace_changed(ws, Path(packed["path"]), packed["name"])
 
 
 @pytest.mark.parametrize("content", [b"\xff", b"\x00", b"hello\x01"])
-def test_json_pack_rejects_binary(tmp_path: Path, content: bytes) -> None:
+def test_pack_rejects_binary(tmp_path: Path, content: bytes) -> None:
     ws = _workspace(tmp_path)
     (ws / "internal/state/binary").write_bytes(content)
-    destination = tmp_path / "packed"
     with pytest.raises((gws.GwsError, UnicodeError)):
-        gws.json_pack(ws, destination, GENERATION)
-    assert not destination.exists()
+        gws.pack(ws, GENERATION, tmp_path / "stage")
+    assert (
+        not list((tmp_path / "stage").glob("*"))
+        if (tmp_path / "stage").exists()
+        else True
+    )
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_pack_rejects_symlink(tmp_path: Path, directory: bool) -> None:
+    ws = _workspace(tmp_path)
+    (ws / "internal/link").symlink_to(
+        ws / ("output" if directory else "output/report/demo.md")
+    )
+    with pytest.raises(gws.GwsError, match="non-regular"):
+        gws.pack(ws, GENERATION, tmp_path / "stage")
+
+
+def test_pack_rejects_missing_roots_and_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _workspace(tmp_path)
+    with (ws / "output/large").open("wb") as stream:
+        stream.truncate(gws.MAX_ENTRY + 1)
+    with pytest.raises(gws.GwsError, match="size limit"):
+        gws.pack(ws, GENERATION, tmp_path / "stage")
+    (ws / "output/large").unlink()
+    monkeypatch.setattr(gws, "MAX_TOTAL", 4)
+    with pytest.raises(gws.GwsError, match="workspace exceeds"):
+        gws.pack(ws, GENERATION, tmp_path / "stage")
+    monkeypatch.setattr(gws, "MAX_TOTAL", 1 << 20)
+    monkeypatch.setattr(gws, "MAX_FILES", 1)
+    with pytest.raises(gws.GwsError, match="too many"):
+        gws.pack(ws, GENERATION, tmp_path / "stage")
+    monkeypatch.setattr(gws, "MAX_FILES", 100)
+    monkeypatch.setattr(gws, "MAX_SNAPSHOT", 8)
+    with pytest.raises(gws.GwsError, match="compressed snapshot exceeds"):
+        gws.pack(ws, GENERATION, tmp_path / "stage")
+    monkeypatch.setattr(gws, "MAX_SNAPSHOT", 1 << 20)
+    with pytest.raises(gws.GwsError, match="invalid generation"):
+        gws.pack(ws, "2026-10-09", tmp_path / "stage")
+    (ws / "output/bad\\name").write_text("x")
+    with pytest.raises(gws.GwsError, match="unsafe"):
+        gws.pack(ws, GENERATION, tmp_path / "stage")
+    (ws / "output/bad\\name").unlink()
+    (ws / "output/report/demo.md").unlink()
+    (ws / "output/report").rmdir()
+    (ws / "output").rmdir()
+    with pytest.raises(gws.GwsError, match="real directory: output"):
+        gws.pack(ws, GENERATION, tmp_path / "stage")
 
 
 @pytest.mark.parametrize(
@@ -60,60 +181,915 @@ def test_json_pack_rejects_binary(tmp_path: Path, content: bytes) -> None:
         "/internal/escape",
         "output//x",
         "foo/bar",
+        "output",
         "output/a\\b",
         "output/a\x00b",
+        7,
     ],
 )
-def test_json_restore_rejects_unsafe_paths(tmp_path: Path, entry: str) -> None:
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(
-        json.dumps({
-            "format": gws.JSON_FORMAT,
-            "generation": GENERATION,
-            "files": [
-                {
-                    "path": entry,
-                    "size": 0,
-                    "sha256": hashlib.sha256(b"").hexdigest(),
-                    "text": "",
-                }
-            ],
-        })
-    )
-    readbacks = tmp_path / "readbacks.json"
-    readbacks.write_text("{}")
+def test_restore_rejects_unsafe_paths(tmp_path: Path, entry: object) -> None:
+    item = _item("output/x")
+    item["path"] = entry
+    path, name = _named(tmp_path, _gzip(_state([item])))
     with pytest.raises(gws.GwsError, match="unsafe"):
-        gws.restore(manifest, readbacks, tmp_path / "restored")
+        gws.restore(path, name, tmp_path / "restored")
     assert not (tmp_path / "restored").exists()
 
 
-@pytest.mark.parametrize("directory", [False, True])
-def test_json_pack_rejects_symlink(tmp_path: Path, directory: bool) -> None:
+@pytest.mark.parametrize(
+    "files",
+    [
+        [_item("output/a"), _item("output/a")],
+        [_item("output/a"), _item("output/a/b")],
+        [_item("output/a/b"), _item("output/a")],
+    ],
+)
+def test_restore_rejects_conflicting_paths(
+    tmp_path: Path, files: list[dict[str, object]]
+) -> None:
+    path, name = _named(tmp_path, _gzip(_state(files)))
+    with pytest.raises(gws.GwsError, match="conflicting"):
+        gws.restore(path, name, tmp_path / "restored")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"size": 99}, "digest mismatch"),
+        ({"sha256": "0" * 64}, "digest mismatch"),
+        ({"text": 5}, "invalid snapshot text"),
+        ({"text": "bad\x01"}, "control"),
+        ({"extra": 1}, "invalid snapshot file entry"),
+        ({"mtime_ns": 5}, "invalid snapshot file entry"),
+    ],
+)
+def test_restore_rejects_tampered_entries(
+    tmp_path: Path, change: dict[str, object], message: str
+) -> None:
+    item = _item("output/a")
+    item.update(change)
+    path, name = _named(tmp_path, _gzip(_state([item])))
+    with pytest.raises(gws.GwsError, match=message):
+        gws.restore(path, name, tmp_path / "restored")
+
+
+@pytest.mark.parametrize("stamp", [True, -1, 2**63, "123", None])
+def test_restore_rejects_invalid_snapshot_mtime(tmp_path: Path, stamp: object) -> None:
+    item = _item("internal/state/snapshots/x.txt", mtime_ns=stamp)
+    path, name = _named(tmp_path, _gzip(_state([item])))
+    with pytest.raises(gws.GwsError, match="mtime"):
+        gws.restore(path, name, tmp_path / "restored")
+
+
+def test_restore_requires_snapshot_mtime(tmp_path: Path) -> None:
+    item = _item("internal/state/snapshots/x.txt")
+    path, name = _named(tmp_path, _gzip(_state([item])))
+    with pytest.raises(gws.GwsError, match="invalid snapshot file entry"):
+        gws.restore(path, name, tmp_path / "restored")
+
+
+def test_restore_rejects_inexact_snapshot_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _item("internal/state/snapshots/x.txt", mtime_ns=1_700_000_000_000_000_001)
+    path, name = _named(tmp_path, _gzip(_state([item])))
+    real_utime = os.utime
+
+    def coarse_utime(target: Path, *, ns: tuple[int, int]) -> None:
+        real_utime(target, ns=(ns[0] - 1, ns[1] - 1))
+
+    monkeypatch.setattr(gws.os, "utime", coarse_utime)
+    with pytest.raises(gws.GwsError, match="precision"):
+        gws.restore(path, name, tmp_path / "restored")
+    assert not (tmp_path / "restored").exists()
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (b"not gzip", "compression"),
+        (gzip.compress(b"not json", mtime=0), "invalid snapshot JSON"),
+        (gzip.compress(b"\xff", mtime=0), "invalid snapshot JSON"),
+        (gzip.compress(b'{"a":1,"a":2}', mtime=0), "duplicate JSON key"),
+        (gzip.compress(b"[]", mtime=0), "schema"),
+        (
+            _gzip({"format": "wsum-json-1", "generation": GENERATION, "files": []}),
+            "schema",
+        ),
+        (_gzip(_state([], "20261009T000001Z")), "schema"),
+        (
+            _gzip({
+                "format": gws.SNAPSHOT_FORMAT,
+                "generation": GENERATION,
+                "files": {},
+            }),
+            "schema",
+        ),
+        (_gzip({**_state([]), "files": ["x"]}), "invalid snapshot file entry"),
+    ],
+)
+def test_restore_rejects_corrupt_snapshot(
+    tmp_path: Path, payload: bytes, message: str
+) -> None:
+    path, name = _named(tmp_path, payload)
+    with pytest.raises(gws.GwsError, match=message):
+        gws.restore(path, name, tmp_path / "restored")
+
+
+def test_restore_rejects_name_digest_mismatch_and_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ws = _workspace(tmp_path)
-    (ws / "internal/link").symlink_to(
-        ws / ("output" if directory else "output/report/demo.md")
+    packed = gws.pack(ws, GENERATION, tmp_path / "stage")
+    path = Path(packed["path"])
+    corrupted = tmp_path / "corrupted.gz"
+    data = bytearray(path.read_bytes())
+    data[-1] ^= 1
+    corrupted.write_bytes(bytes(data))
+    with pytest.raises(gws.GwsError, match="does not match its file name"):
+        gws.restore(corrupted, packed["name"], tmp_path / "r1")
+    truncated = tmp_path / "truncated.gz"
+    truncated.write_bytes(path.read_bytes()[:-8])
+    with pytest.raises(gws.GwsError, match="does not match"):
+        gws.restore(truncated, packed["name"], tmp_path / "r2")
+    with pytest.raises(gws.GwsError, match="unexpected file"):
+        gws.restore(path, "workspace.json.gz", tmp_path / "r3")
+    monkeypatch.setattr(gws, "MAX_PAYLOAD", 4)
+    with pytest.raises(gws.GwsError, match="payload exceeds"):
+        gws.restore(path, packed["name"], tmp_path / "r4")
+    monkeypatch.setattr(gws, "MAX_PAYLOAD", 1 << 20)
+    monkeypatch.setattr(gws, "MAX_FILES", 1)
+    with pytest.raises(gws.GwsError, match="too many"):
+        gws.restore(path, packed["name"], tmp_path / "r5")
+    monkeypatch.setattr(gws, "MAX_FILES", 100)
+    monkeypatch.setattr(gws, "MAX_TOTAL", 4)
+    with pytest.raises(gws.GwsError, match="workspace exceeds"):
+        gws.restore(path, packed["name"], tmp_path / "r6")
+    assert not any((tmp_path / f"r{index}").exists() for index in range(1, 7))
+
+
+def test_verify_download_requires_independent_digest(tmp_path: Path) -> None:
+    original = tmp_path / "report.md"
+    original.write_bytes("# Report\r\n\u65e5\tend".encode())
+    download = tmp_path / "download.md"
+    download.write_bytes(original.read_bytes())
+    digest = hashlib.sha256(original.read_bytes()).hexdigest()
+    assert gws.verify_download(download, expected=original)["verified"] is True
+    assert gws.verify_download(download, sha256=digest, size=len(original.read_bytes()))
+    with pytest.raises(gws.GwsError, match="independent"):
+        gws.verify_download(download)
+    with pytest.raises(gws.GwsError, match="independent"):
+        gws.verify_download(download, sha256="ABC")
+    with pytest.raises(gws.GwsError, match="either"):
+        gws.verify_download(download, sha256=digest, expected=original)
+    with pytest.raises(gws.GwsError, match="invalid expected byte size"):
+        gws.verify_download(download, sha256=digest, size=-1)
+    with pytest.raises(gws.GwsError, match="size mismatch"):
+        gws.verify_download(download, sha256=digest, size=1)
+    download.write_bytes(original.read_bytes().replace(b"\r\n", b"\n "))
+    with pytest.raises(gws.GwsError, match="SHA-256 mismatch"):
+        gws.verify_download(download, expected=original)
+    download.unlink()
+    with pytest.raises(gws.GwsError, match="regular file"):
+        gws.verify_download(download, expected=original)
+
+
+# Canonical report and its live Google Docs Markdown export, captured from a
+# connector round trip (create_file text/markdown -> export text/markdown).
+_DOC_CANONICAL = """# Web Update Monitor Report
+
+Run: `run_20261207T180000Z_ab12`
+
+<!-- wsum:target fixture:start -->
+## fixture \u2014 Example Tool changelog
+
+**Material update** (priority 1). Source: <https://raw.example/e2e/fixture.md>
+
+- 2026-12-07: Example Tool 2.0 released with a *breaking* API change.
+  - Nested: `snake_case_name` renamed; see [diff](https://example.com/a_b?x=1&y=2).
+- Escapes: 5 * 3 = 15, path C:\\tmp\\x, under_score, #hash, 100%.
+
+1. Step one
+
+```text
+code block line_1
+```
+
+| Field | New |
+| --- | --- |
+| version | 2.0 |
+<!-- wsum:target fixture:end -->
+"""
+_DOC_EXPORT = """\ufeff# Web Update Monitor Report\r
+\r
+Run: `run_20261207T180000Z_ab12`\r
+\r
+## fixture \u2014 Example Tool changelog\r
+\r
+**Material update** (priority 1). Source: \
+[https\\://raw.example/e2e/fixture.md](https://raw.example/e2e/fixture.md)\r
+\r
+- 2026-12-07: Example Tool 2.0 released with a *breaking* API change.  \r
+  - Nested: `snake_case_name` renamed; see [diff](https://example.com/a_b?x=1&y=2).  \r
+- Escapes: 5 \\* 3 \\= 15, path C:\\\\tmp\\\\x, under\\_score, \\#hash, 100%.  \r
+1. Step one  \r
+\r
+```\r
+code block line_1\r
+```\r
+\r
+| Field | New |\r
+| :---- | :---- |\r
+| version | 2.0 |"""
+
+
+def test_verify_doc_normalizes_docs_round_trip(tmp_path: Path) -> None:
+    canonical = tmp_path / "report.md"
+    canonical.write_text(_DOC_CANONICAL, encoding="utf-8")
+    exported = tmp_path / "export.md"
+    exported.write_bytes(_DOC_EXPORT.encode("utf-8"))
+    result = gws.verify_doc(exported, canonical)
+    assert result["verified"] is True
+    assert result["tokens"] == 78
+    for old, new in (("2.0 released", "3.0 released"), ("Step one", "Step")):
+        exported.write_bytes(_DOC_EXPORT.replace(old, new).encode("utf-8"))
+        with pytest.raises(gws.GwsError, match="differs from canonical report"):
+            gws.verify_doc(exported, canonical)
+    exported.write_bytes(_DOC_EXPORT.encode("utf-8") + b" extra")
+    with pytest.raises(gws.GwsError, match="at token 78"):
+        gws.verify_doc(exported, canonical)
+    exported.write_bytes(b"\xff\xfe")
+    with pytest.raises(gws.GwsError, match="exported Doc is not UTF-8"):
+        gws.verify_doc(exported, canonical)
+    exported.write_bytes(b"<!-- only a comment -->\n---\n")
+    with pytest.raises(gws.GwsError, match="exported Doc has no readable text"):
+        gws.verify_doc(exported, canonical)
+    exported.unlink()
+    with pytest.raises(gws.GwsError, match="regular file"):
+        gws.verify_doc(exported, canonical)
+
+
+def test_verify_doc_normalizes_list_numbers_entities_and_tags(tmp_path: Path) -> None:
+    # Captured live: Docs renumbers "1./1./1." and a separate "3./4." list,
+    # decodes entities, and replaces <br>/<b> with a space/bold markup.
+    canonical = tmp_path / "report.md"
+    canonical.write_text(
+        "# Probe\n\n1. alpha\n1. beta\n1. gamma\n\n3. three\n4. four\n\n"
+        "| A | B |\n| --- | --- |\n| x &amp; y | a<br>b |\n\n"
+        "Tom &amp; Jerry <b>bold</b> line\n",
+        encoding="utf-8",
     )
-    with pytest.raises(gws.GwsError, match="non-regular"):
-        gws.json_pack(ws, tmp_path / "packed", GENERATION)
+    exported = tmp_path / "export.md"
+    exported.write_text(
+        "# Probe\n\n1. alpha  \n     \n2. beta  \n     \n3. gamma  \n     \n"
+        "4. three  \n     \n5. four\n\n| A | B |\n| :---- | :---- |\n"
+        "| x & y | a b |\n\nTom & Jerry **bold** line",
+        encoding="utf-8",
+    )
+    assert gws.verify_doc(exported, canonical)["tokens"] == 16
+    exported.write_text(
+        exported.read_text(encoding="utf-8").replace("gamma", "delta"),
+        encoding="utf-8",
+    )
+    with pytest.raises(gws.GwsError, match="differs from canonical report"):
+        gws.verify_doc(exported, canonical)
 
 
-def test_json_pack_rejects_oversized_input(tmp_path: Path) -> None:
-    ws = _workspace(tmp_path)
-    with (ws / "output/large").open("wb") as stream:
-        stream.truncate(gws.MAX_ENTRY + 1)
-    with pytest.raises(gws.GwsError, match="size limit"):
-        gws.json_pack(ws, tmp_path / "packed", GENERATION)
+def test_verify_doc_keeps_signs_and_operators(tmp_path: Path) -> None:
+    canonical = tmp_path / "report.md"
+    canonical.write_text(
+        "> Margin changed by \u22125% and limit = 10 \u2264 cap\n", encoding="utf-8"
+    )
+    exported = tmp_path / "export.md"
+    exported.write_text(
+        "> Margin changed by \u22125% and limit \\= 10 \u2264 cap", encoding="utf-8"
+    )
+    assert gws.verify_doc(exported, canonical)["verified"] is True
+    for old, new in (("\u22125", "+5"), ("\\=", "<"), ("\u2264", "\u2265")):
+        exported.write_text(
+            "> Margin changed by \u22125% and limit \\= 10 \u2264 cap".replace(
+                old, new
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(gws.GwsError, match="differs from canonical report"):
+            gws.verify_doc(exported, canonical)
+
+
+def test_verify_doc_keeps_every_currency_denomination(tmp_path: Path) -> None:
+    canonical = tmp_path / "report.md"
+    exported = tmp_path / "export.md"
+    # Fullwidth and other currency signs outside the common ranges, with the
+    # sign before them, are tokens too.
+    for left, right in (
+        ("-\uffe55 million", "-\uff045 million"),
+        ("-\uffe55", "+\uffe55"),
+        ("\u058f10", "\u060b10"),
+        ("\uff0d5\uff05", "\uff0b5\uff05"),
+        ("5\u2030", "5%"),
+    ):
+        canonical.write_text(f"Fee {left}\n", encoding="utf-8")
+        exported.write_text(f"Fee {left}\n", encoding="utf-8")
+        assert gws.verify_doc(exported, canonical)["verified"] is True
+        exported.write_text(f"Fee {right}\n", encoding="utf-8")
+        with pytest.raises(gws.GwsError, match="differs from canonical report"):
+            gws.verify_doc(exported, canonical)
+
+
+def test_verify_doc_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    canonical = tmp_path / "report.md"
+    canonical.write_text(_DOC_CANONICAL, encoding="utf-8")
+    exported = tmp_path / "export.md"
+    exported.write_bytes(_DOC_EXPORT.encode("utf-8"))
+    args = ("verify-doc", "--file", str(exported), "--expected", str(canonical))
+    assert _run(monkeypatch, capsys, *args)["verified"] is True
+    exported.write_text("# Other", encoding="utf-8")
+    assert "differs" in _fails(monkeypatch, capsys, *args)
+
+
+def _record(generation: str, file_id: str, digest: str = "a" * 64) -> dict[str, str]:
+    return {"name": f"workspace-{generation}-{digest}.json.gz", "id": file_id}
+
+
+def test_snapshots_select_newest_and_plan_retention() -> None:
+    records = [
+        _record("20261001T000000Z", "id1"),
+        _record("20261003T000000Z", "id3"),
+        _record("20261002T000000Z", "id2"),
+        _record("20261004T000000Z", "id4"),
+        _record("20261005T000000Z", "id5"),
+    ]
+    plan = gws.snapshots(records)
+    assert plan["active"] == records[4]
+    assert plan["generation"] == "20261005T000000Z"
+    assert plan["sha256"] == "a" * 64
+    assert plan["retain"] == ["id5", "id4", "id3"]
+    assert plan["trash"] == ["id2", "id1"]
+    assert gws.snapshots([]) == {
+        "active": None,
+        "generation": None,
+        "sha256": None,
+        "retain": [],
+        "trash": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("listing", "message"),
+    [
+        ({}, "array"),
+        (["x"], "name and id"),
+        ([{"name": "x"}], "name and id"),
+        ([{"name": 1, "id": "a"}], "name and id"),
+        ([{"name": "notes.txt", "id": "a"}], "unexpected file"),
+        ([_record("20261301T000000Z", "a")], "invalid generation"),
+        ([_record(GENERATION, "bad id")], "Drive file ID"),
+        ([_record(GENERATION, "a"), _record(GENERATION, "a")], "duplicate"),
+        (
+            [_record(GENERATION, "a"), _record(GENERATION, "b", "b" * 64)],
+            "duplicate snapshot generation",
+        ),
+    ],
+)
+def test_snapshots_fail_closed(listing: object, message: str) -> None:
+    with pytest.raises(gws.GwsError, match=message):
+        gws.snapshots(listing)
 
 
 def test_generation_guard() -> None:
     now = datetime(2026, 10, 9, tzinfo=UTC)
-    snapshot = {"name": f"workspace-{GENERATION}.json", "id": "restored-id"}
+    snapshot = _record(GENERATION, "restored-id")
     assert gws.next_generation([], now, None) == GENERATION
     assert gws.next_generation([snapshot], now, snapshot) == "20261009T000001Z"
-    with pytest.raises(gws.GwsError, match="duplicate"):
-        gws.next_generation([snapshot] * 2, now, snapshot)
+    later = datetime(2026, 10, 10, tzinfo=UTC)
+    assert gws.next_generation([snapshot], later, snapshot) == "20261010T000000Z"
     with pytest.raises(gws.GwsError, match="active snapshot changed"):
         gws.next_generation([snapshot], now, None)
+    with pytest.raises(gws.GwsError, match="active snapshot changed"):
+        gws.next_generation([], now, snapshot)
+    newer = _record("20261009T000005Z", "other-writer")
+    with pytest.raises(gws.GwsError, match="active snapshot changed"):
+        gws.next_generation([snapshot, newer], now, snapshot)
+
+
+def test_file_reference_and_context(tmp_path: Path) -> None:
+    source = tmp_path / "file.md"
+    source.write_bytes(b"# x\n")
+    ref = gws.file_reference(source)
+    digest = hashlib.sha256(b"# x\n").hexdigest()
+    assert ref == {
+        "base64Content": f"sha256:{digest}:{source.resolve().as_posix()}",
+        "sha256": digest,
+        "size": 4,
+    }
+    exported = tmp_path / "doc.txt"
+    exported.write_bytes(b"\xef\xbb\xbfTitle\r\n\r\nBody\r\nEnd")
+    result = gws.context(exported, tmp_path / "out/doc.txt", "doc")
+    assert (tmp_path / "out/doc.txt").read_bytes() == b"Title\n\nBody\nEnd"
+    assert result["size"] == len(b"Title\n\nBody\nEnd")
+    with pytest.raises(gws.GwsError, match="must not exist"):
+        gws.context(exported, tmp_path / "out/doc.txt", "doc")
+    markdown = tmp_path / "context.md"
+    markdown.write_bytes(b"\xef\xbb\xbf# Focus\r\nAI\r")
+    gws.context(
+        markdown, tmp_path / "md.txt", "markdown", drive_size=markdown.stat().st_size
+    )
+    assert (tmp_path / "md.txt").read_bytes() == b"# Focus\nAI\n"
+
+
+@pytest.mark.parametrize(
+    ("content", "kind", "size", "message"),
+    [
+        (b"x", "pdf", None, "kind"),
+        (b"x", "markdown", None, "size metadata"),
+        (b"x", "markdown", 2, "size mismatch"),
+        (b"x" * (256 * 1024 + 1), "markdown", 256 * 1024 + 1, "256 KiB"),
+        (b"\xff", "doc", None, "UTF-8"),
+        (b" \r\n\t", "doc", None, "empty"),
+        (b"x" * (128 * 1024 + 1), "doc", None, "128 KiB"),
+    ],
+)
+def test_context_fails_closed(
+    tmp_path: Path, content: bytes, kind: str, size: int | None, message: str
+) -> None:
+    source = tmp_path / "source"
+    source.write_bytes(content)
+    with pytest.raises(gws.GwsError, match=message):
+        gws.context(source, tmp_path / "out.txt", kind, drive_size=size)
+    assert not (tmp_path / "out.txt").exists()
+
+
+def test_project_sheet_csv_export(tmp_path: Path) -> None:
+    core = _stub_core(tmp_path)
+    export = tmp_path / "export.csv"
+    export.write_bytes(
+        b"\xef\xbb\xbfname,url,keywords,priority,enabled,notes\r\n"
+        b'A,https://example.com,"x, ""y""",1,TRUE,ignored\r\n'
+        b"B,https://example.org,,2,FALSE,"
+    )
+    dest = tmp_path / "targets.csv"
+    values = tmp_path / "values.json"
+    # Shape captured live from Sheets get_values: trailing empties omitted.
+    rows = [
+        ["name", "url", "keywords", "priority", "enabled", "notes"],
+        ["A", "https://example.com", 'x, "y"', "1", "TRUE", "ignored"],
+        ["B", "https://example.org", "", "2", "FALSE"],
+    ]
+    values.write_text(json.dumps({"range": "S!A1:Z1000", "values": rows}))
+    assert gws.project_sheet_csv(export, dest, core, values=values) == 1
+    assert dest.read_text().splitlines() == [
+        "name,url,publisher,category,keywords,priority,enabled",
+        'A,https://example.com,,,"x, ""y""",1,TRUE',
+        "B,https://example.org,,,,2,FALSE",
+    ]
+    export.write_bytes(b"")
+    with pytest.raises(gws.GwsError, match="non-empty"):
+        gws.project_sheet_csv(export, dest, core, values=values)
+    export.write_bytes(b"\xff")
+    with pytest.raises(gws.GwsError, match="UTF-8"):
+        gws.project_sheet_csv(export, dest, core, values=values)
+
+
+def test_project_sheet_csv_rejects_truncated_export(tmp_path: Path) -> None:
+    core = _stub_core(tmp_path)
+    dest = tmp_path / "targets.csv"
+    dest.write_text("previous")
+    export = tmp_path / "export.csv"
+    # A complete row for A, cut before B's row: valid CSV, missing a target.
+    export.write_bytes(b"name,url,enabled\r\nA,https://a.example,TRUE\r\n")
+    values = tmp_path / "values.json"
+    full = [
+        ["name", "url", "enabled"],
+        ["A", "https://a.example", "TRUE"],
+        ["B", "https://b.example", "TRUE"],
+    ]
+    values.write_text(json.dumps({"values": full}))
+    with pytest.raises(gws.GwsError, match="does not match Sheets values at row 3"):
+        gws.project_sheet_csv(export, dest, core, values=values)
+    export.write_bytes(b"name,url,enabled\r\nA,https://a.example,FALSE\r\n")
+    values.write_text(json.dumps({"values": full[:2]}))
+    with pytest.raises(gws.GwsError, match="at row 2"):
+        gws.project_sheet_csv(export, dest, core, values=values)
+    values.write_text(json.dumps({"values": [["name", "url"], ["A", 1]]}))
+    with pytest.raises(gws.GwsError, match="formatted strings"):
+        gws.project_sheet_csv(export, dest, core, values=values)
+    assert dest.read_text() == "previous"
+
+
+def test_project_sheet_json_boolean_cells(tmp_path: Path) -> None:
+    core = _stub_core(tmp_path)
+    source = tmp_path / "sheet.json"
+    source.write_text(
+        json.dumps({
+            "values": [["name", "url", "enabled"], ["A", "https://e.com", False]]
+        })
+    )
+    dest = tmp_path / "targets.csv"
+    assert gws.project(source, dest, core) == 1
+    assert dest.read_text().splitlines()[1] == "A,https://e.com,,,,,false"
+    for bad in ([], [["name", "url"], "row"], [["name", "url"], [None, "x"]]):
+        source.write_text(json.dumps(bad))
+        with pytest.raises(gws.GwsError):
+            gws.project(source, dest, core)
+    source.write_text(json.dumps({"values": [["name", "keywords"], ["A", "x"]]}))
+    with pytest.raises(gws.GwsError, match="name and url"):
+        gws.project(source, dest, core)
+
+
+def _run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *argv: str
+) -> Any:  # ruff: ignore[any-type]
+    monkeypatch.setattr(sys, "argv", ["gws.py", *argv])
+    gws.main()
+    return json.loads(capsys.readouterr().out)
+
+
+def _fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *argv: str
+) -> str:
+    monkeypatch.setattr(sys, "argv", ["gws.py", *argv])
+    with pytest.raises(SystemExit) as exc:
+        gws.main()
+    assert exc.value.code == 1
+    return capsys.readouterr().err
+
+
+class FakeDrive:
+    """In-memory Drive folder emulating exact file-reference uploads/downloads."""
+
+    def __init__(self) -> None:
+        """Start with an empty folder."""
+        self.files: dict[str, tuple[str, bytes]] = {}
+        self.counter = 0
+
+    def create(self, name: str, base64_content: str) -> str:
+        """Resolve a ``sha256:<hex>:<path>`` file reference like the app does.
+
+        Returns:
+            The new Drive file ID.
+        """
+        _, digest, path = base64_content.split(":", 2)
+        content = Path(path).read_bytes()
+        assert hashlib.sha256(content).hexdigest() == digest
+        self.counter += 1
+        file_id = f"file{self.counter}"
+        self.files[file_id] = (name, content)
+        return file_id
+
+    def listing(self, path: Path) -> Path:
+        """Write a complete name/id listing as the agent would save it.
+
+        Returns:
+            The listing path.
+        """
+        path.write_text(
+            json.dumps([
+                {"name": name, "id": key} for key, (name, _) in self.files.items()
+            ]),
+            encoding="utf-8",
+        )
+        return path
+
+    def download(self, file_id: str, path: Path) -> Path:
+        """Save exact bytes, like ``download_file_content``.
+
+        Returns:
+            The local download path.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(self.files[file_id][1])
+        return path
+
+
+def _checkpoint(
+    drive: FakeDrive,
+    session: Path,
+    ws: Path,
+    expected: dict[str, str] | None,
+    committed: Path | None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[dict[str, str] | None, Path | None]:
+    """Run the SKILL.md persistence handoff against the fake Drive folder.
+
+    Returns:
+        The committed identity and its verified local read-back.
+    """
+    listing = drive.listing(session / "listing.json")
+    expected_path = session / "expected.json"
+    expected_path.write_text(json.dumps(expected))
+    args = [
+        "--listing",
+        str(listing),
+        "--expected",
+        str(expected_path),
+        "--workspace",
+        str(ws),
+    ]
+    if committed is not None:
+        args += ["--committed", str(committed)]
+    info = _run(monkeypatch, capsys, "next-generation", *args)
+    if not info["changed"]:
+        return expected, committed
+    packed = _run(
+        monkeypatch,
+        capsys,
+        "pack",
+        "--workspace",
+        str(ws),
+        "--generation",
+        info["generation"],
+        "--out-dir",
+        str(session / "stage"),
+    )
+    file_id = drive.create(packed["name"], packed["base64Content"])
+    readback = drive.download(file_id, session / "readback" / packed["name"])
+    assert _run(
+        monkeypatch,
+        capsys,
+        "verify-download",
+        "--file",
+        str(readback),
+        "--expected",
+        packed["path"],
+    )["verified"]
+    plan = _run(
+        monkeypatch, capsys, "snapshots", "--listing", str(drive.listing(listing))
+    )
+    assert plan["active"] == {"name": packed["name"], "id": file_id}
+    for stale in plan["trash"]:
+        del drive.files[stale]
+    return plan["active"], readback
+
+
+def test_cross_session_lifecycle_with_fake_drive(  # ruff: ignore[too-many-locals]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    drive = FakeDrive()
+    first = tmp_path / "session1"
+    ws = _workspace(first)
+    active, committed = _checkpoint(drive, first, ws, None, None, monkeypatch, capsys)
+    assert active is not None
+    assert committed is not None
+    # Unchanged workspace: no upload.
+    again, _ = _checkpoint(drive, first, ws, active, committed, monkeypatch, capsys)
+    assert again == active
+    assert len(drive.files) == 1
+    # A fresh session restores only from Drive.
+    second = tmp_path / "session2"
+    plan = _run(
+        monkeypatch,
+        capsys,
+        "snapshots",
+        "--listing",
+        str(drive.listing(tmp_path / "l.json")),
+    )
+    download = drive.download(
+        plan["active"]["id"], second / "dl" / plan["active"]["name"]
+    )
+    restored = second / "workspace"
+    result = _run(
+        monkeypatch,
+        capsys,
+        "restore",
+        "--snapshot",
+        str(download),
+        "--name",
+        plan["active"]["name"],
+        "--workspace",
+        str(restored),
+    )
+    assert result["file_count"] == 3
+    assert (restored / "output/report/demo.md").read_bytes() == (
+        ws / "output/report/demo.md"
+    ).read_bytes()
+    current: tuple[dict[str, str] | None, Path | None] = (plan["active"], download)
+    for index in range(4):
+        (restored / f"output/note{index}.md").write_text(f"note {index}\n")
+        current = _checkpoint(drive, second, restored, *current, monkeypatch, capsys)
+    assert len(drive.files) == gws.KEEP_GENERATIONS
+    # A concurrent writer makes this session's expectation stale: fail closed.
+    (restored / "output/extra.md").write_text("x")
+    stale_expected = {
+        "name": "workspace-20200101T000000Z-" + "0" * 64 + ".json.gz",
+        "id": "x",
+    }
+    expected_path = second / "stale.json"
+    expected_path.write_text(json.dumps(stale_expected))
+    err = _fails(
+        monkeypatch,
+        capsys,
+        "next-generation",
+        "--listing",
+        str(drive.listing(second / "listing.json")),
+        "--expected",
+        str(expected_path),
+    )
+    assert "active snapshot changed" in err
+
+
+def test_cli_argument_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws = _workspace(tmp_path)
+    listing = tmp_path / "listing.json"
+    listing.write_text("[]")
+    expected = tmp_path / "expected.json"
+    expected.write_text("null")
+    assert _run(
+        monkeypatch,
+        capsys,
+        "next-generation",
+        "--listing",
+        str(listing),
+        "--expected",
+        str(expected),
+    ).keys() == {"generation"}
+    assert "--committed requires --workspace" in _fails(
+        monkeypatch,
+        capsys,
+        "next-generation",
+        "--listing",
+        str(listing),
+        "--expected",
+        str(expected),
+        "--committed",
+        str(listing),
+    )
+    assert "requires an expected snapshot" in _fails(
+        monkeypatch,
+        capsys,
+        "next-generation",
+        "--listing",
+        str(listing),
+        "--expected",
+        str(expected),
+        "--workspace",
+        str(ws),
+        "--committed",
+        str(listing),
+    )
+    record = _record(GENERATION, "id1")
+    listing.write_text(json.dumps([record]))
+    expected.write_text(json.dumps(record))
+    assert "requires --committed" in _fails(
+        monkeypatch,
+        capsys,
+        "next-generation",
+        "--listing",
+        str(listing),
+        "--expected",
+        str(expected),
+        "--workspace",
+        str(ws),
+    )
+    assert _run(monkeypatch, capsys, "file-ref", "--file", str(listing))["size"] > 0
+    assert "regular file" in _fails(
+        monkeypatch, capsys, "file-ref", "--file", str(tmp_path)
+    )
+    out = tmp_path / "ctx.txt"
+    source = tmp_path / "ctx.md"
+    source.write_text("ctx")
+    assert (
+        _run(
+            monkeypatch,
+            capsys,
+            "context",
+            "--file",
+            str(source),
+            "--output",
+            str(out),
+            "--kind",
+            "markdown",
+            "--drive-size",
+            "3",
+        )["size"]
+        == 3
+    )
+    export = tmp_path / "export.csv"
+    export.write_text("name,url\nA,https://example.com\n")
+    sheet_values = tmp_path / "values.json"
+    sheet_values.write_text(
+        json.dumps({"values": [["name", "url"], ["A", "https://example.com"]]})
+    )
+    core = _stub_core(tmp_path)
+    assert _run(
+        monkeypatch,
+        capsys,
+        "project",
+        "--sheet-csv",
+        str(export),
+        "--sheet-values",
+        str(sheet_values),
+        "--targets",
+        str(tmp_path / "t.csv"),
+        "--core-skill-dir",
+        str(core),
+    ) == {"target_groups": 1}
+    assert "must be used together" in _fails(
+        monkeypatch,
+        capsys,
+        "project",
+        "--sheet-csv",
+        str(export),
+        "--targets",
+        str(tmp_path / "t.csv"),
+    )
+    assert "requires --drive-csv" in _fails(
+        monkeypatch,
+        capsys,
+        "project",
+        "--csv",
+        str(export),
+        "--drive-size",
+        "3",
+        "--targets",
+        str(tmp_path / "t.csv"),
+    )
+    report = ws / "output/report/20261009T000000Z-abcdef12.md"
+    report.write_text("# r\n")
+    led = ws / "internal/gws/delivery.json"
+    pending = _run(
+        monkeypatch, capsys, "ledger", "--ledger", str(led), "--report", str(report)
+    )
+    assert pending["delivered"] is False
+    assert pending["drive_name"] == "Web Update Report — 20261009T000000Z-abcdef12.md"
+    assert pending["doc_name"] == "Web Update Report — 20261009T000000Z-abcdef12"
+    assert pending["base64Content"].startswith(f"sha256:{pending['sha256']}:")
+    done = _run(
+        monkeypatch,
+        capsys,
+        "ledger",
+        "--ledger",
+        str(led),
+        "--report",
+        str(report),
+        "--record",
+    )
+    assert done["delivered"] is True
+    assert "base64Content" not in done
+
+
+def test_observation_identity_survives_drive_snapshot_restore(tmp_path: Path) -> None:
+    import workspace  # ruff: ignore[import-outside-top-level]
+
+    ws = _workspace(tmp_path)
+    targets = tmp_path / "targets.csv"
+    targets.write_text("name,url\nExample,https://example.com/\n")
+    target_id = str(workspace.load_targets(targets)[0]["target_id"])
+    fetched = tmp_path / "fetch.txt"
+    fetched.write_text("baseline content\n")
+    run_id = "20261001T000000Z-deadbeef"
+    state = ws / "internal" / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    workspace._write_run_manifest(  # pyright: ignore[reportPrivateUsage]
+        state,
+        {
+            "schema": "wsum.run/1",
+            "run_id": run_id,
+            "targets": {target_id: {"name": "Example", "outcome": None}},
+        },
+    )
+    workspace.ingest_agent_fetch(
+        ws,
+        targets,
+        target_id=target_id,
+        run_id=run_id,
+        input_path=fetched,
+        link_depth=0,
+    )
+    expected = workspace.observation_status(ws, target_id=target_id)
+    assert expected["baseline_updated_at"] is not None
+    packed = gws.pack(ws, GENERATION, tmp_path / "stage")
+    restored = tmp_path / "restored"
+    gws.restore(Path(packed["path"]), packed["name"], restored)
+    assert workspace.observation_status(restored, target_id=target_id) == expected
+    snapshot = Path("internal/state/snapshots") / f"{target_id}.txt"
+    assert (restored / snapshot).stat().st_mtime_ns == (
+        ws / snapshot
+    ).stat().st_mtime_ns
+
+
+def test_report_delivery_retry_after_failed_ledger_persistence(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path)
+    report = ws / "output/report/20261009T000000Z-abcdef12.md"
+    report.write_text("# report\n")
+    led = ws / "internal/gws/delivery.json"
+    committed = gws.pack(ws, GENERATION, tmp_path / "stage")
+    # Delivery verified and recorded locally, but the checkpoint upload failed:
+    # recovery restores the last committed generation, which has no ledger entry.
+    assert gws.ledger(led, report, record=True)["delivered"] is True
+    restored = tmp_path / "restored"
+    gws.restore(Path(committed["path"]), committed["name"], restored)
+    retry = gws.ledger(
+        restored / "internal/gws/delivery.json",
+        restored / "output/report/20261009T000000Z-abcdef12.md",
+        record=False,
+    )
+    assert retry["delivered"] is False
+    assert retry["sha256"] == hashlib.sha256(b"# report\n").hexdigest()
 
 
 def test_delivery_ledger_fail_closed(tmp_path: Path) -> None:
@@ -461,1063 +1437,123 @@ def test_drive_csv_cli_requires_size_metadata(
     assert dest.read_bytes() == source.read_bytes()
 
 
+def test_verify_doc_keeps_the_sign_before_a_currency_amount(tmp_path: Path) -> None:
+    canonical = tmp_path / "report.md"
+    canonical.write_text("> Fee changed by -$5 and +€3\n", encoding="utf-8")
+    exported = tmp_path / "export.md"
+    exported.write_text("> Fee changed by -$5 and +€3\n", encoding="utf-8")
+    assert gws.verify_doc(exported, canonical)["verified"] is True
+    exported.write_text("> Fee changed by $5 and +€3\n", encoding="utf-8")
+    with pytest.raises(gws.GwsError, match="differs from canonical report"):
+        gws.verify_doc(exported, canonical)
+
+
+# --- Review 6241726311 follow-ups ---
+
+
 @pytest.mark.parametrize(
-    ("field", "value"),
+    ("canonical", "changed"),
     [
-        ("size", True),
-        ("sha256", "invalid"),
-        ("id", "../file"),
-        ("path", "internal/../escape"),
-        ("extra", "unsupported"),
+        ("Margin impact: -$5 million", "Margin impact: -€5 million"),
+        (
+            "Margin impact: \u2212\u20ac\u00a05 million",
+            "Margin impact: +\u20ac\u00a05 million",
+        ),
+        ("Fee: $ 5", "Fee: 5"),
     ],
 )
-def test_restore_rejects_invalid_manifest_fields(
-    tmp_path: Path, field: str, value: object
+def test_verify_doc_keeps_currency_and_spaced_signs(
+    tmp_path: Path, canonical: str, changed: str
 ) -> None:
-    ws = _json_workspace(tmp_path)
-    manifest, readbacks, _, _ = _json_commit(ws, tmp_path, GENERATION)
-    data = json.loads(manifest.read_text())
-    data["files"][0][field] = value
-    manifest.write_text(json.dumps(data))
-    destination = tmp_path / "restored"
-    with pytest.raises(gws.GwsError):
-        gws.restore(manifest, readbacks, destination)
-    assert not destination.exists()
-
-
-@pytest.mark.parametrize("suffix", ["", "/child"])
-def test_restore_rejects_conflicting_paths(tmp_path: Path, suffix: str) -> None:
-    manifest, readbacks, _, _ = _json_commit(
-        _json_workspace(tmp_path), tmp_path, GENERATION
-    )
-    data = json.loads(manifest.read_text())
-    item = data["files"][0]
-    data["files"].append({**item, "path": item["path"] + suffix})
-    manifest.write_text(json.dumps(data))
-    with pytest.raises(gws.GwsError):
-        gws.restore(manifest, readbacks, tmp_path / "restored")
-    assert not (tmp_path / "restored").exists()
+    expected = tmp_path / "report.md"
+    expected.write_text(f"> {canonical}\n", encoding="utf-8")
+    exported = tmp_path / "export.md"
+    exported.write_text(f"> {canonical}\n", encoding="utf-8")
+    assert gws.verify_doc(exported, expected)["verified"] is True
+    exported.write_text(f"> {changed}\n", encoding="utf-8")
+    with pytest.raises(gws.GwsError, match="differs from canonical report"):
+        gws.verify_doc(exported, expected)
 
 
 @pytest.mark.parametrize(
-    "replacement", [b"{}", b'{"format":"bad","format":"wsum-json-1"}', b"{"]
-)
-def test_restore_rejects_bad_manifest_json(tmp_path: Path, replacement: bytes) -> None:
-    manifest, readbacks = tmp_path / "manifest.json", tmp_path / "readbacks.json"
-    manifest.write_bytes(replacement)
-    readbacks.write_text("{}")
-    with pytest.raises(ValueError, match=r"manifest|JSON|duplicate|property name"):
-        gws.restore(manifest, readbacks, tmp_path / "restored")
-    assert not (tmp_path / "restored").exists()
-
-
-@pytest.mark.parametrize("replacement", [b"", b"x" * 26])
-def test_restore_rejects_damaged_payload(tmp_path: Path, replacement: bytes) -> None:
-    manifest, maps, receipts, _ = _json_commit(
-        _json_workspace(tmp_path), tmp_path, GENERATION
-    )
-    path = Path(next(iter(next(iter(receipts.values()))["readbacks"].values())))
-    path.write_bytes(replacement)
-    with pytest.raises(gws.GwsError):
-        gws.restore(manifest, maps, tmp_path / "restored")
-    assert not (tmp_path / "restored").exists()
-
-
-def test_report_delivery_retry_after_failed_checkpoint(tmp_path: Path) -> None:
-    ws = _json_workspace(tmp_path)
-    report = ws / "output/report/20261009T000000Z-abcdef12.md"
-    report.write_text("canonical report\n")
-    first, first_maps, _, _ = _json_commit(ws, tmp_path, GENERATION)
-    gws.ledger(ws / "internal/gws/delivery.json", report, record=True)
-    # The modified ledger was not durably checkpointed.
-    restored = tmp_path / "retry"
-    gws.restore(first, first_maps, restored)
-    restored_report = restored / report.relative_to(ws)
-    restored_ledger = restored / "internal/gws/delivery.json"
-    assert not gws.ledger(restored_ledger, restored_report, record=False)["delivered"]
-    gws.ledger(restored_ledger, restored_report, record=True)
-    second, maps, _, _ = _json_commit(restored, tmp_path, "20261009T000001Z")
-    gws.restore(second, maps, tmp_path / "final")
-    assert gws.ledger(
-        tmp_path / "final/internal/gws/delivery.json",
-        tmp_path / "final" / report.relative_to(ws),
-        record=False,
-    )["delivered"]
-
-
-@pytest.mark.parametrize(
-    "current",
+    "record",
     [
-        [],
-        [{"name": f"workspace-{GENERATION}.json", "id": "replacement"}],
-        [{"name": "workspace-20261009T000001Z.json", "id": "new"}],
+        "internal/state/baselines/page2.json",
+        "internal/state/observations/page2.json",
     ],
 )
-def test_generation_rejects_stale_identity(current: list[dict[str, str]]) -> None:
-    expected = {"name": f"workspace-{GENERATION}.json", "id": "original"}
-    with pytest.raises(gws.GwsError, match="active snapshot changed"):
-        gws.next_generation(current, datetime(2026, 10, 9, tzinfo=UTC), expected)
-
-
-def test_json_commands_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_pack_and_restore_refuse_a_lost_baseline_snapshot(
+    tmp_path: Path, record: str
 ) -> None:
-    ws = _json_workspace(tmp_path)
-    staged = tmp_path / "cli-staged"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "gws.py",
-            "json-pack",
-            "--workspace",
-            str(ws),
-            "--snapshot",
-            str(staged),
-            "--generation",
-            GENERATION,
-        ],
-    )
-    gws.main()
-    assert json.loads(capsys.readouterr().out)["format"] == gws.JSON_FORMAT
-
-    manifest, maps, _, _ = _json_commit(ws, tmp_path, "20261009T000001Z")
-    # The CLI accepts verified prior state without recreating large object chunks.
-    reused_stage = tmp_path / "cli-reused-stage"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "gws.py",
-            "json-pack",
-            "--workspace",
-            str(ws),
-            "--snapshot",
-            str(reused_stage),
-            "--generation",
-            "20261009T000002Z",
-            "--previous-manifest",
-            str(manifest),
-        ],
-    )
-    gws.main()
-    assert json.loads(capsys.readouterr().out)["generation"] == "20261009T000002Z"
-    assert not list((reused_stage / "objects").iterdir())
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["gws.py", "verify", "--manifest", str(manifest), "--readbacks", str(maps)],
-    )
-    gws.main()
-    assert json.loads(capsys.readouterr().out)["file_count"] > 0
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "gws.py",
-            "restore",
-            "--manifest",
-            str(manifest),
-            "--readbacks",
-            str(maps),
-            "--workspace",
-            str(tmp_path / "restored"),
-        ],
-    )
-    gws.main()
-    assert json.loads(capsys.readouterr().out)["generation"] == "20261009T000001Z"
-
-
-def test_base64_bridge_preserves_exact_utf8(tmp_path: Path) -> None:
-    """Model-mediated text transport can be validated against local bytes."""
-    original = tmp_path / "original.txt"
-    original.write_bytes(b"\xef\xbb\xbf" + "報告\r\n".encode() + b"no newline")
-    transfer = gws.transfer_encode(original)
-    assert transfer["size"] == len(original.read_bytes())
-    assert transfer["sha256"] == hashlib.sha256(original.read_bytes()).hexdigest()
-    encoded = tmp_path / "from-connector.b64"
-    encoded.write_text(str(transfer["base64Content"]), encoding="ascii")
-    dest = tmp_path / "readback.txt"
-    result = gws.transfer_decode(
-        encoded, dest, int(transfer["size"]), str(transfer["sha256"])
-    )
-    assert result["verified"] is True
-    assert dest.read_bytes() == original.read_bytes()
-    assert base64.b64decode(str(transfer["base64Content"])) == dest.read_bytes()
-
-
-@pytest.mark.parametrize(
-    ("encoded", "size", "digest"),
-    [
-        ("not-base64!", 1, None),
-        ("YQ==", 2, None),
-        ("Yg==", 1, hashlib.sha256(b"a").hexdigest()),
-        ("YQ==", 1, "0" * 63),
-    ],
-)
-def test_base64_bridge_rejects_invalid_readback(
-    tmp_path: Path, encoded: str, size: int, digest: str | None
-) -> None:
-    """A failed read-back never creates a partial local source file."""
-    source = tmp_path / "download.b64"
-    source.write_text(encoded)
-    dest = tmp_path / "readback.txt"
-    with pytest.raises(gws.GwsError):
-        gws.transfer_decode(source, dest, size, digest)
-    assert not dest.exists()
-
-
-def test_base64_bridge_source_has_no_independent_digest(tmp_path: Path) -> None:
-    """Original Drive CSV can only prove byte size without a source checksum."""
-    source = tmp_path / "download.b64"
-    source.write_text("YQ==")
-    dest = tmp_path / "readback.txt"
-    assert gws.transfer_decode(source, dest, 1, None)["verified"] is False
-    assert dest.read_bytes() == b"a"
-    with pytest.raises(gws.GwsError, match="must not exist"):
-        gws.transfer_decode(source, dest, 1, None)
-
-
-def test_observation_identity_survives_drive_snapshot_restore(tmp_path: Path) -> None:
-    import workspace  # ruff: ignore[import-outside-top-level]
-
     ws = _workspace(tmp_path)
-    targets = tmp_path / "targets.csv"
-    targets.write_text("name,url\nExample,https://example.com/\n")
-    target_id = str(workspace.load_targets(targets)[0]["target_id"])
-    fetched = tmp_path / "fetch.txt"
-    fetched.write_text("baseline content\n")
-    workspace.ingest_agent_fetch(
-        ws,
-        targets,
-        target_id=target_id,
-        run_id="20261001T000000Z-deadbeef",
-        input_path=fetched,
-        link_depth=0,
+    path = ws / record
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"target_id": "page2", "pending_baseline_sha256": "a" * 64})
     )
-    expected = workspace.observation_status(ws, target_id=target_id)
-    assert expected["baseline_updated_at"] is not None
-    manifest, maps, _, _ = _json_commit(ws, tmp_path, GENERATION)
-    restored = tmp_path / "restored"
-    gws.restore(manifest, maps, restored)
-    assert workspace.observation_status(restored, target_id=target_id) == expected
-    snapshot = Path("internal/state/snapshots") / f"{target_id}.txt"
-    assert (restored / snapshot).stat().st_mtime_ns == (
-        ws / snapshot
-    ).stat().st_mtime_ns
+    with pytest.raises(gws.GwsError, match="snapshot is missing for page2"):
+        gws.pack(ws, GENERATION, tmp_path / "stage")
+    files = [
+        _item("internal/state/snapshots/page.txt", mtime_ns=1_700_000_000_000_000_000),
+        _item(record, path.read_text()),
+    ]
+    snapshot, name = _named(tmp_path, _gzip(_state(files)))
+    with pytest.raises(gws.GwsError, match="snapshot is missing for page2"):
+        gws.restore(snapshot, name, tmp_path / "restored")
 
 
-@pytest.mark.parametrize("stamp", [True, -1, 2**63, "123", None])
-def test_restore_rejects_invalid_snapshot_mtime(tmp_path: Path, stamp: object) -> None:
-    manifest, maps, _, _ = _json_commit(_json_workspace(tmp_path), tmp_path, GENERATION)
-    data = json.loads(manifest.read_text())
-    snapshot = next(item for item in data["files"] if "snapshots/" in item["path"])
-    snapshot["mtime_ns"] = stamp
-    manifest.write_text(json.dumps(data))
-    destination = tmp_path / "restored"
-    with pytest.raises(gws.GwsError, match="unsafe"):
-        gws.restore(manifest, maps, destination)
-    assert not destination.exists()
+def test_pack_accepts_observations_without_a_baseline_digest(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path)
+    observations = ws / "internal/state/observations"
+    observations.mkdir(parents=True)
+    (observations / "fresh.json").write_text(json.dumps({"baseline_sha256": None}))
+    (observations / "broken.json").write_text("{")
+    (observations / "page.json").write_text(json.dumps({"baseline_sha256": "a" * 64}))
+    assert gws.pack(ws, GENERATION, tmp_path / "stage")["name"]
 
 
-def test_restore_rejects_inexact_snapshot_mtime(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manifest, maps, _, _ = _json_commit(_json_workspace(tmp_path), tmp_path, GENERATION)
-    original = gws.os.utime
-
-    def inexact(path: Path, *, ns: tuple[int, int]) -> None:
-        original(path, ns=(ns[0] - 1, ns[1] - 1))
-
-    monkeypatch.setattr(gws.os, "utime", inexact)
-    destination = tmp_path / "restored"
-    with pytest.raises(gws.GwsError, match="mtime precision"):
-        gws.restore(manifest, maps, destination)
-    assert not destination.exists()
-
-
-class _ChunkRef(TypedDict):
-    id: str
-    size: int
-    sha256: str
-
-
-class _ObjectReceipt(TypedDict):
-    head: _ChunkRef
-    readbacks: dict[str, str]
-
-
-def _json_workspace(tmp: Path) -> Path:
-    ws = tmp / "workspace"
-    (ws / "output/report").mkdir(parents=True)
-    (ws / "internal/state/snapshots").mkdir(parents=True)
-    (ws / "internal/gws").mkdir(parents=True)
-    (ws / "internal/gws/delivery.json").write_text(
-        '{"reports":{},"version":1}', encoding="utf-8"
-    )
-    (ws / "output/report/a.md").write_bytes(b"# Heading\r\n")
-    original = ws / "internal/state/snapshots/source.txt"
-    original.write_bytes(os.urandom(72_000).hex().encode())
-    stamp = 1_700_000_000_123_456_789
-    os.utime(original, ns=(stamp, stamp))
-    return ws
-
-
-def _json_commit(
-    ws: Path,
-    tmp: Path,
-    generation: str,
-    previous: dict[str, _ObjectReceipt] | None = None,
-) -> tuple[Path, Path, dict[str, _ObjectReceipt], Path]:
-    """Simulate exact-ID textContent uploads and verified readbacks.
-
-    Returns:
-        Manifest path, readback map path, object receipts, and staged files.
-    """
-    staged = tmp / ("stage-" + generation)
-    draft = gws.json_pack(ws, staged, generation)
-    assert draft["format"] == "wsum-json-1"
-    objects: dict[str, _ObjectReceipt] = dict(previous or {})
-    for item in draft["files"]:
-        if "object" not in item or item["sha256"] in objects:
-            continue
-        digest = item["sha256"]
-        count = item["object"]["chunks"]
-        nxt = tmp / ("next-" + digest + ".json")
-        nxt.write_text("null")
-        readbacks: dict[str, str] = {}
-        for index in reversed(range(count)):
-            chunk_path = tmp / f"{generation}-{digest}-{index}.txt"
-            meta = gws.json_link(
-                staged / "objects" / digest / f"{index:04d}.txt", nxt, index, chunk_path
-            )
-            relay = gws.transfer_text(chunk_path)
-            assert relay["textContent"] == chunk_path.read_text()
-            assert "base64Content" not in relay
-            file_id = f"id-{generation}-{digest[:8]}-{index}"
-            readbacks[file_id] = str(chunk_path)
-            nxt.write_text(
-                json.dumps({
-                    "id": file_id,
-                    "size": meta["size"],
-                    "sha256": meta["sha256"],
-                })
-            )
-        objects[digest] = {
-            "head": cast("_ChunkRef", json.loads(nxt.read_text())),
-            "readbacks": readbacks,
-        }
-    receipts = tmp / ("receipts-" + generation + ".json")
-    # Only entries referenced by this checkpoint; old objects are still reusable.
-    wanted = {item["sha256"] for item in draft["files"] if "object" in item}
-    current = {digest: objects[digest] for digest in wanted}
-    receipts.write_text(json.dumps(current))
-    manifest = tmp / ("manifest-" + generation + ".json")
-    gws.json_prepare(staged, receipts, manifest)
-    assert gws.verify(manifest, receipts)["generation"] == generation
-    return manifest, receipts, current, staged
-
-
-class FakeDrive:
-    """Small exact-ID text store; no production connector or credentials."""
-
-    def __init__(self, root: Path) -> None:
-        """Initialize an empty store."""
-        self.root = root
-        root.mkdir()
-        self.files: dict[str, tuple[str, bytes]] = {}
-        self.objects: dict[str, dict[str, _ObjectReceipt]] = {}
-        self.sequence = 0
-        self.durable: list[dict[str, str]] = []
-
-    def create(self, name: str, content: bytes) -> str:
-        """Create an immutable text file.
-
-        Returns:
-            The returned stable file ID.
-        """
-        content.decode("utf-8")
-        self.sequence += 1
-        file_id = f"id-{self.sequence}"
-        self.files[file_id] = (name, content)
-        return file_id
-
-    def listing(self) -> list[dict[str, str]]:
-        """Return a complete direct-child listing."""
-        return [{"id": key, "name": value[0]} for key, value in self.files.items()]
-
-    def read(self, file_id: str) -> Path:
-        """Materialize complete exact-ID bytes.
-
-        Returns:
-            The local read-back path.
-        """
-        path = self.root / file_id
-        path.write_bytes(self.files[file_id][1])
-        return path
-
-    def readbacks(self, manifest: Path) -> Path:
-        """Materialize every referenced payload.
-
-        Returns:
-            The mapping file path.
-        """
-        objects = self.objects[manifest.name]
-        result = {
-            digest: {
-                "head": receipt["head"],
-                "readbacks": {key: str(self.read(key)) for key in receipt["readbacks"]},
-            }
-            for digest, receipt in objects.items()
-        }
-        path = self.root / (manifest.name + "-readbacks.json")
-        path.write_text(json.dumps(result))
-        return path
-
-    def upload_objects(
-        self, snapshot: Path, generation: str, failure: str
-    ) -> dict[str, _ObjectReceipt]:
-        """Upload hash-linked objects with optional injected transport damage.
-
-        Returns:
-            Object heads and exact-ID readbacks keyed by content digest.
-        """
-        receipts: dict[str, _ObjectReceipt] = {}
-        for item in json.loads((snapshot / "draft.json").read_text())["files"]:
-            if "object" not in item or item["sha256"] in receipts:
-                continue
-            digest = item["sha256"]
-            nxt = snapshot / "next.json"
-            nxt.write_text("null")
-            readbacks: dict[str, str] = {}
-            for index in reversed(range(item["object"]["chunks"])):
-                chunk = snapshot / f"upload-{digest}-{index}.txt"
-                meta = gws.json_link(
-                    snapshot / "objects" / digest / f"{index:04d}.txt",
-                    nxt,
-                    index,
-                    chunk,
-                )
-                text = gws.transfer_text(chunk)["textContent"]
-                assert isinstance(text, str)
-                content = text.encode("utf-8")
-                file_id = self.create(
-                    f"object-{generation}-{digest}-{index}.txt", content
-                )
-                if failure == "missing":
-                    del self.files[file_id]
-                if failure == "truncated":
-                    self.files[file_id] = (self.files[file_id][0], content[:-1])
-                if failure == "corrupt":
-                    self.files[file_id] = (self.files[file_id][0], b"x" * len(content))
-                readbacks[file_id] = str(self.read(file_id))
-                nxt.write_text(json.dumps({"id": file_id, **meta}))
-                if failure == "incomplete":
-                    break
-            receipts[digest] = {
-                "head": cast("_ChunkRef", json.loads(nxt.read_text())),
-                "readbacks": readbacks,
-            }
-        return receipts
-
-    def commit(
-        self, ws: Path, expected: dict[str, str] | None, failure: str = ""
-    ) -> dict[str, str]:
-        """Follow the contract, recording durability after verification.
-
-        Returns:
-            The committed identity.
-
-        Raises:
-            gws.GwsError: Manifest read-back mismatch.
-        """
-        generation = gws.next_generation(
-            self.listing(), datetime(2026, 10, 9, tzinfo=UTC), expected
-        )
-        snapshot = self.root / f"stage-{generation}-{self.sequence}"
-        gws.json_pack(ws, snapshot, generation)
-        receipts = self.upload_objects(snapshot, generation, failure)
-        receipt_path = snapshot / "receipts.json"
-        receipt_path.write_text(json.dumps(receipts))
-        manifest = snapshot / "manifest.json"
-        gws.json_prepare(snapshot, receipt_path, manifest)
-        if failure == "stale":
-            self.create("workspace-20261010T000000Z.json", b"{}")
-        # The second guard is immediately before the last create.
-        gws.next_generation(self.listing(), datetime(2026, 10, 9, tzinfo=UTC), expected)
-        name = f"workspace-{generation}.json"
-        file_id = self.create(name, manifest.read_bytes())
-        if failure == "manifest":
-            self.files[file_id] = (name, b"{}")
-        self.objects[file_id] = receipts
-        downloaded = self.read(file_id)
-        if downloaded.read_bytes() != manifest.read_bytes():
-            message = "manifest read-back mismatch"
-            raise gws.GwsError(message)
-        gws.verify(downloaded, self.readbacks(downloaded))
-        active = {"name": name, "id": file_id}
-        assert gws.next_generation(
-            self.listing(), datetime(2026, 10, 9, tzinfo=UTC), active
-        )
-        self.durable.append(active)
-        return active
-
-    def cleanup(self) -> None:
-        """Apply a verified retention plan."""
-        rows: list[dict[str, str]] = []
-        for identity in (
-            row for row in self.listing() if gws.SNAPSHOT_RE.fullmatch(row["name"])
-        ):
-            manifest = self.read(identity["id"])
-            # Each manifest needs its own mapping file for the retained snapshot.
-            readbacks = self.root / f"reads-{identity['id']}.json"
-            readbacks.write_bytes(self.readbacks(manifest).read_bytes())
-            rows.append({
-                **identity,
-                "manifest": str(manifest),
-                "readbacks": str(readbacks),
-            })
-        generations = self.root / "generations.json"
-        generations.write_text(json.dumps(rows))
-        plan = gws.retention(generations)
-        # Delete manifests first; a stop between these phases only leaks data.
-        obsolete = {row["id"] for row in rows} - set(plan["retain"])
-        for file_id in [*sorted(obsolete), *sorted(set(plan["delete"]) - obsolete)]:
-            del self.files[file_id]
-        self.durable = [row for row in self.durable if row["id"] in plan["retain"]]
-
-
-def test_small_json_state_with_external_snapshots_restores_exact_bytes(
+def test_prior_report_recognizes_a_copy_uploaded_before_coverage(
     tmp_path: Path,
 ) -> None:
-    ws = _json_workspace(tmp_path)
-    generation = "20261020T000000Z"
-    first, maps, _, stage = _json_commit(ws, tmp_path, generation)
-    state = json.loads(first.read_text())
-    assert first.stat().st_size < gws.JSON_MAX_STATE_BYTES
-    assert "text" in next(x for x in state["files"] if x["path"].endswith("a.md"))
-    assert "object" in next(
-        x for x in state["files"] if x["path"].endswith("source.txt")
-    )
-    other = tmp_path / "second-stage"
-    gws.json_pack(ws, other, generation)
-    assert (stage / "draft.json").read_bytes() == (other / "draft.json").read_bytes()
-    assert not list(stage.glob("objects/*/source.txt"))
-    assert not list(other.glob("objects/*/source.txt"))
-    restored = tmp_path / "restored"
-    gws.restore(first, maps, restored)
-    for path in ws.rglob("*"):
-        if path.is_file():
-            copied = restored / path.relative_to(ws)
-            assert copied.read_bytes() == path.read_bytes()
-            if "snapshots" in path.parts:
-                assert copied.stat().st_mtime_ns == path.stat().st_mtime_ns
+    root = tmp_path / "ws"
+    (root / "internal/state").mkdir(parents=True)
+    report = root / "output/report/20261001T000000Z-deadbeef.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("# Web Update Report\n\nAlpha changed: -$5.\n")
+    uploaded = tmp_path / "uploaded.md"
+    uploaded.write_bytes(report.read_bytes())
+    workspace.close_run(root, run_id="20261001T000000Z-deadbeef")
+    with pytest.raises(gws.GwsError, match="size mismatch"):
+        gws.verify_download(uploaded, expected=report)
+    assert gws.prior_report(uploaded, report)["prior_version"] is True
+    edited = tmp_path / "edited.md"
+    edited.write_text("# Web Update Report\n\nAlpha changed: +$5.\n")
+    assert gws.prior_report(edited, report)["prior_version"] is False
+    # Trailing bytes are part of the identity: only the exact earlier
+    # rendering, ending in one newline, matches.
+    for suffix in (b"", b"\n", b" \n", b"\r\n"):
+        variant = tmp_path / "variant.md"
+        variant.write_bytes(uploaded.read_bytes().rstrip(b"\n") + suffix)
+        assert gws.prior_report(variant, report)["prior_version"] is (suffix == b"\n")
+    assert gws.prior_report(report, uploaded) == {"prior_version": False}
 
 
-def test_json_pack_reuses_large_object_fragments_and_restores(tmp_path: Path) -> None:
-    ws = _json_workspace(tmp_path)
-    previous, previous_maps, receipts, _ = _json_commit(ws, tmp_path, GENERATION)
-    stage = tmp_path / "reused-stage"
-    draft = gws.json_pack(ws, stage, "20261009T000001Z", previous_manifest=previous)
-    assert not list((stage / "objects").iterdir())
-
-    receipt_map = {
-        item["sha256"]: {
-            "head": receipts[item["sha256"]]["head"],
-            "previous_manifest": str(previous),
-        }
-        for item in draft["files"]
-        if "object" in item
-    }
-    receipt_path = tmp_path / "reuse-receipts.json"
-    receipt_path.write_text(json.dumps(receipt_map))
-    output = tmp_path / "reused-manifest.json"
-    prepared = gws.json_prepare(stage, receipt_path, output)
-    assert prepared["new_objects"] == 0
-    assert prepared["reused_objects"] > 0
-    assert gws.json_verify_commit(output, receipt_path)["new_objects"] == 0
-    assert gws.verify(output, previous_maps)["generation"] == "20261009T000001Z"
-    restored = tmp_path / "reused-restored"
-    gws.restore(output, previous_maps, restored)
-    for source in ws.rglob("*"):
-        if source.is_file():
-            target = restored / source.relative_to(ws)
-            assert target.read_bytes() == source.read_bytes()
-            if "snapshots" in source.parts:
-                assert target.stat().st_mtime_ns == source.stat().st_mtime_ns
-
-
-def test_json_pack_stages_new_large_objects_once(tmp_path: Path) -> None:
-    ws = _json_workspace(tmp_path)
-    previous, _, _, _ = _json_commit(ws, tmp_path, GENERATION)
-    previous_object_count = sum(
-        "object" in item for item in json.loads(previous.read_text())["files"]
-    )
-
-    # A new large object still creates fragments.
-    (ws / "output/report/a.md").write_bytes(b"x" * 2048)
-    next_stage = tmp_path / "next-stage"
-    changed = gws.json_pack(
-        ws, next_stage, "20261009T000002Z", previous_manifest=previous
-    )
-    assert sum("object" in item for item in changed["files"]) > previous_object_count
-    assert len(list((next_stage / "objects").iterdir())) == 1
-
-    # Two different files with the same new digest stage one chunk chain.
-    (ws / "output/report/duplicate1.md").write_bytes(b"z" * 2048)
-    (ws / "output/report/duplicate2.md").write_bytes(b"z" * 2048)
-    deduplicated = tmp_path / "deduplicated-stage"
-    gws.json_pack(ws, deduplicated, "20261009T000003Z", previous_manifest=previous)
-    assert len(list((deduplicated / "objects").iterdir())) == 2
-
-
-def test_json_pack_rejects_ambiguous_or_invalid_previous_object_map(
-    tmp_path: Path,
-) -> None:
-    ws = _json_workspace(tmp_path)
-    previous, _, _, _ = _json_commit(ws, tmp_path, GENERATION)
-
-    # An ambiguous previous digest/chunk-count mapping is rejected.
-    conflicting = tmp_path / "conflicting-previous.json"
-    prior = json.loads(previous.read_text())
-    original = next(item for item in prior["files"] if "object" in item)
-    duplicate = {**original, "path": "internal/state/snapshots/other.txt"}
-    duplicate["object"] = {
-        **original["object"],
-        "chunks": original["object"]["chunks"] + 1,
-    }
-    prior["files"].append(duplicate)
-    conflicting.write_text(json.dumps(prior))
-    with pytest.raises(gws.GwsError, match="conflicting prior object"):
-        gws.json_pack(
-            ws,
-            tmp_path / "conflict-stage",
-            "20261009T000004Z",
-            previous_manifest=conflicting,
-        )
-
-    invalid = tmp_path / "invalid-previous.json"
-    invalid.write_text("{}")
-    with pytest.raises(gws.GwsError, match="invalid JSON state"):
-        gws.json_pack(
-            ws,
-            tmp_path / "invalid-stage",
-            "20261009T000003Z",
-            previous_manifest=invalid,
-        )
-
-
-def test_workspace_change_detection_preserves_bytes_and_mtime(
-    tmp_path: Path,
-) -> None:
-    ws = _json_workspace(tmp_path)
-    manifest, _, _, _ = _json_commit(ws, tmp_path, GENERATION)
-    assert gws._workspace_changed(ws, manifest) is False
-
-    # Staging files are excluded from checkpoints, just as in json_pack.
-    temporary = ws / "internal/gws/.tmp-staging"
-    temporary.write_text("discard me", encoding="utf-8")
-    assert gws._workspace_changed(ws, manifest) is False
-    temporary.unlink()
-
-    report = ws / "output/report/a.md"
-    original = report.read_bytes()
-    report.write_bytes(original.replace(b"Heading", b"Changed"))
-    assert gws._workspace_changed(ws, manifest) is True
-    report.write_bytes(original)
-    assert gws._workspace_changed(ws, manifest) is False
-    renamed = report.with_name("renamed.md")
-    report.rename(renamed)
-    assert gws._workspace_changed(ws, manifest) is True
-    renamed.rename(report)
-
-    snapshot = ws / "internal/state/snapshots/source.txt"
-    stamp = snapshot.stat().st_mtime_ns
-    os.utime(snapshot, ns=(stamp + 1_000_000_000, stamp + 1_000_000_000))
-    assert gws._workspace_changed(ws, manifest) is True
-    os.utime(snapshot, ns=(stamp, stamp))
-    assert gws._workspace_changed(ws, manifest) is False
-
-    extra = ws / "internal/gws/added.json"
-    extra.write_text("{}", encoding="utf-8")
-    assert gws._workspace_changed(ws, manifest) is True
-    extra.unlink()
-    report.unlink()
-    assert gws._workspace_changed(ws, manifest) is True
-
-
-def test_workspace_change_detection_rejects_invalid_state(
-    tmp_path: Path,
-) -> None:
-    ws = _json_workspace(tmp_path)
-    manifest, _, _, _ = _json_commit(ws, tmp_path, GENERATION)
-    manifest.write_text("{}", encoding="utf-8")
-    with pytest.raises(gws.GwsError, match="invalid JSON state"):
-        gws._workspace_changed(ws, manifest)
-
-
-def test_next_generation_cli_enforces_drive_identity_before_noop(
+def test_prior_report_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    ws = _json_workspace(tmp_path)
-    manifest, _, _, _ = _json_commit(ws, tmp_path, GENERATION)
-    expected = {"name": f"workspace-{GENERATION}.json", "id": "committed"}
-    expected_path = tmp_path / "expected.json"
-    expected_path.write_text(json.dumps(expected))
-    listed = tmp_path / "listed.json"
-    listed.write_text(json.dumps([expected]))
-    argv = [
-        "gws.py",
-        "next-generation",
-        "--snapshots-json",
-        str(listed),
-        "--expected-snapshot-json",
-        str(expected_path),
-        "--workspace",
-        str(ws),
-        "--manifest",
-        str(manifest),
-    ]
-    monkeypatch.setattr(sys, "argv", argv)
-    gws.main()
-    result = json.loads(capsys.readouterr().out)
-    assert result["changed"] is False
-    assert result["generation"] > GENERATION
-
-    (ws / "output/report/a.md").write_bytes(b"# Changed")
-    gws.main()
-    assert json.loads(capsys.readouterr().out)["changed"] is True
-
-    # An externally replaced active generation must fail even on a no-op.
-    (ws / "output/report/a.md").write_bytes(b"# Heading\r\n")
-    listed.write_text(json.dumps([{**expected, "id": "replacement"}]))
-    with pytest.raises(SystemExit) as failure:
-        gws.main()
-    assert failure.value.code == 1
-    assert "active snapshot changed" in capsys.readouterr().err
-
-    # Initial creation does not need an old manifest.
-    listed.write_text("[]")
-    expected_path.write_text("null")
-    monkeypatch.setattr(sys, "argv", argv[:-2])
-    gws.main()
-    assert json.loads(capsys.readouterr().out)["changed"] is True
-
-    # The conflict guard also works without the workspace optimization.
-    monkeypatch.setattr(sys, "argv", argv[:-4])
-    gws.main()
-    assert "changed" not in json.loads(capsys.readouterr().out)
-
-    # A manifest without its required workspace argument is rejected.
-    monkeypatch.setattr(sys, "argv", [*argv[:-4], "--manifest", str(manifest)])
-    with pytest.raises(SystemExit) as invalid:
-        gws.main()
-    assert invalid.value.code == 1
-    assert "--manifest requires --workspace" in capsys.readouterr().err
-
-
-def test_json_prepare_rejects_corrupt_staged_chunks(tmp_path: Path) -> None:
-    """A corrupt compressed staging fragment cannot be committed as new or reused."""
-    ws = _json_workspace(tmp_path)
-    first, receipts, previous, stage = _json_commit(ws, tmp_path, "20261020T000000Z")
-    chunk = next(stage.glob("objects/*/0000.txt"))
-    chunk.write_text("AAAA", encoding="ascii")
-    with pytest.raises(gws.GwsError, match=r"compressed object|SHA-256 mismatch"):
-        gws.json_prepare(stage, receipts, tmp_path / "invalid-new.json")
-    assert not (tmp_path / "invalid-new.json").exists()
-
-    reused = tmp_path / "reused-stage"
-    draft = gws.json_pack(ws, reused, "20261020T000001Z")
-    reused_receipts = {
-        item["sha256"]: {
-            "head": previous[item["sha256"]]["head"],
-            "previous_manifest": str(first),
-        }
-        for item in draft["files"]
-        if "object" in item
-    }
-    reused_file = tmp_path / "reused-receipts.json"
-    reused_file.write_text(json.dumps(reused_receipts))
-    next(reused.glob("objects/*/0000.txt")).write_text("AAAA", encoding="ascii")
-    with pytest.raises(gws.GwsError, match="reused object must not stage chunks"):
-        gws.json_prepare(reused, reused_file, tmp_path / "invalid-reused.json")
-    assert not (tmp_path / "invalid-reused.json").exists()
-
-
-def test_reuse_unchanged_objects_between_generations(tmp_path: Path) -> None:
-    ws = _json_workspace(tmp_path)
-    a, _, old, _ = _json_commit(ws, tmp_path, "20261020T000000Z")
-    # Only the inline current-state file changed, object head IDs remain identical.
-    (ws / "internal/gws/delivery.json").write_text(
-        '{"reports":{"run":"abc"},"version":1}'
+    report = tmp_path / "report.md"
+    report.write_text(f"# R\n\n{gws.COVERAGE_START}\nx\n")
+    copy = tmp_path / "copy.md"
+    copy.write_text("# R\n")
+    result = _run(
+        monkeypatch,
+        capsys,
+        "prior-report",
+        "--file",
+        str(copy),
+        "--expected",
+        str(report),
     )
-    b, b_map, new, _ = _json_commit(ws, tmp_path, "20261020T000001Z", old)
-    assert {v["head"]["id"] for v in old.values()} == {
-        v["head"]["id"] for v in new.values()
-    }
-    assert gws.verify(b, b_map)["generation"] == "20261020T000001Z"
-    rows: list[dict[str, str]] = []
-    for i, (manifest, maps) in enumerate((
-        (a, tmp_path / "receipts-20261020T000000Z.json"),
-        (b, b_map),
-    )):
-        generation = json.loads(manifest.read_text())["generation"]
-        rows.append({
-            "name": f"workspace-{generation}.json",
-            "id": f"manifest-{i}",
-            "manifest": str(manifest),
-            "readbacks": str(maps),
-        })
-    rows_path = tmp_path / "rows.json"
-    rows_path.write_text(json.dumps(rows))
-    plan = gws.retention(rows_path)
-    assert set(plan["retain"]) == {"manifest-0", "manifest-1"}
-    assert plan["delete"] == []
-
-
-def test_changed_or_missing_readback_fails_without_restore(tmp_path: Path) -> None:
-    ws = _json_workspace(tmp_path)
-    manifest, maps, receipts, _ = _json_commit(ws, tmp_path, "20261020T000000Z")
-    first = next(iter(receipts.values()))
-    path = Path(next(iter(first["readbacks"].values())))
-    expected = path.read_bytes()
-    path.write_bytes(expected[:-1])
-    with pytest.raises(gws.GwsError, match="readback mismatch"):
-        gws.restore(manifest, maps, tmp_path / "should-not-exist")
-    assert not (tmp_path / "should-not-exist").exists()
-
-
-def test_oversized_state_fails_closed(tmp_path: Path) -> None:
-    ws = _json_workspace(tmp_path)
-    folder = ws / "internal/state"
-    for index in range(1800):
-        (folder / f"{index:04d}.json").write_text('{"x":"y"}')
-    with pytest.raises(gws.GwsError, match="JSON exceeds connector"):
-        gws.json_pack(ws, tmp_path / "too-large", "20261020T000000Z")
-    assert not (tmp_path / "too-large").exists()
-
-
-def test_retention_preserves_shared_current_objects(tmp_path: Path) -> None:
-    ws = _json_workspace(tmp_path)
-    rows: list[dict[str, str]] = []
-    previous: dict[str, _ObjectReceipt] | None = None
-    protected: set[str] = set()
-    for second in range(5):
-        generation = f"20261020T00000{second}Z"
-        manifest, maps, previous, _ = _json_commit(ws, tmp_path, generation, previous)
-        for receipt in previous.values():
-            protected.update(receipt["readbacks"])
-        rows.append({
-            "name": f"workspace-{generation}.json",
-            "id": f"manifest-{second}",
-            "manifest": str(manifest),
-            "readbacks": str(maps),
-        })
-    manifest_list = tmp_path / "current-generations.json"
-    manifest_list.write_text(json.dumps(rows))
-    plan = gws.retention(manifest_list)
-    assert set(plan["retain"]) == {"manifest-2", "manifest-3", "manifest-4"}
-    assert set(plan["delete"]) == {"manifest-0", "manifest-1"}
-    assert not protected.intersection(plan["delete"])
-
-    # A corrupt generation aborts retention before any deletion is planned.
-    first = Path(rows[0]["manifest"])
-    first.write_text("{}", encoding="utf-8")
-    with pytest.raises(gws.GwsError, match="invalid JSON state"):
-        gws.retention(manifest_list)
-
-
-def test_reuse_checkpoint_skips_unchanged_chunk_downloads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only changed objects need exact-ID chunk reads on a checkpoint."""
-    ws = _json_workspace(tmp_path)
-    first, old_reads, previous, _ = _json_commit(ws, tmp_path, "20261020T000000Z")
-    (ws / "internal/gws/delivery.json").write_text(
-        '{"reports":{"20261020T000000Z-abcdef01":"' + "0" * 64 + '"},"version":1}'
-    )
-    staged = tmp_path / "stage-reused"
-    draft = gws.json_pack(ws, staged, "20261020T000001Z", previous_manifest=first)
-    receipts = {
-        item["sha256"]: {
-            "head": previous[item["sha256"]]["head"],
-            "previous_manifest": str(first),
-        }
-        for item in draft["files"]
-        if "object" in item
-    }
-    receipts_path = tmp_path / "reused-receipts.json"
-    receipts_path.write_text(json.dumps(receipts))
-    second = tmp_path / "reused-manifest.json"
-
-    def forbid_chunk_reads(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("unchanged objects must not require chunk readbacks")
-
-    monkeypatch.setattr(gws, "_json_object_bytes", forbid_chunk_reads)
-    counts = gws.json_prepare(staged, receipts_path, second)
-    assert counts["new_objects"] == 0
-    assert counts["reused_objects"] == len(receipts)
-    check = gws.json_verify_commit(second, receipts_path)
-    assert check["reused_objects"] == len(receipts)
-
-    # Full restore still needs the previous exact-ID readbacks.
-    monkeypatch.undo()
-    restored = tmp_path / "reused-restored"
-    assert gws.restore(second, old_reads, restored)["generation"] == "20261020T000001Z"
-    assert (restored / "internal/state/snapshots/source.txt").read_bytes() == (
-        ws / "internal/state/snapshots/source.txt"
-    ).read_bytes()
-
-
-def test_reuse_rejects_unproven_reference(tmp_path: Path) -> None:
-    """Reject an object head that was not present in the previous commit."""
-    ws = _json_workspace(tmp_path)
-    first, _, previous, _ = _json_commit(ws, tmp_path, "20261020T000000Z")
-    stage = tmp_path / "stage-untrusted"
-    draft = gws.json_pack(ws, stage, "20261020T000001Z", previous_manifest=first)
-    receipts = {
-        item["sha256"]: {
-            "head": {
-                **previous[item["sha256"]]["head"],
-                "id": "unrelated-id",
-            },
-            "previous_manifest": str(first),
-        }
-        for item in draft["files"]
-        if "object" in item
-    }
-    file = tmp_path / "untrusted-receipts.json"
-    file.write_text(json.dumps(receipts))
-    with pytest.raises(gws.GwsError, match="not in prior verified"):
-        gws.json_prepare(stage, file, tmp_path / "should-not-commit.json")
-
-
-def test_inline_state_rejects_control_bytes_even_if_digest_matches(
-    tmp_path: Path,
-) -> None:
-    """An attacker-supplied inline NUL must fail before workspace restore."""
-    ws = _json_workspace(tmp_path)
-    manifest, maps, _, _ = _json_commit(ws, tmp_path, "20261020T000000Z")
-    state = json.loads(manifest.read_text())
-    inline = next(item for item in state["files"] if "text" in item)
-    bad = "x" + chr(0)
-    inline["text"] = bad
-    data = bad.encode()
-    inline["size"] = len(data)
-    inline["sha256"] = hashlib.sha256(data).hexdigest()
-    altered = tmp_path / "altered-manifest.json"
-    altered.write_text(json.dumps(state))
-    with pytest.raises(gws.GwsError, match="inline state mismatch"):
-        gws.verify(altered, maps)
-    assert not (tmp_path / "untrusted-restore").exists()
-
-
-def test_commit_verify_rejects_replaced_head(tmp_path: Path) -> None:
-    """Lightweight post-upload validation must bind to the prepared reference."""
-    ws = _json_workspace(tmp_path)
-    manifest, receipts_path, receipts, _ = _json_commit(
-        ws, tmp_path, "20261020T000000Z"
-    )
-    forged = json.loads(manifest.read_text())
-    entry = next(item for item in forged["files"] if "object" in item)
-    original = receipts[entry["sha256"]]["head"]["id"]
-    entry["object"]["head"]["id"] = "attacker-controlled-id"
-    assert original != entry["object"]["head"]["id"]
-    altered = tmp_path / "altered-head-manifest.json"
-    altered.write_text(json.dumps(forged))
-    with pytest.raises(gws.GwsError, match="reference changed"):
-        gws.json_verify_commit(altered, receipts_path)
-
-
-@pytest.mark.parametrize(
-    "failure", ["truncated", "corrupt", "missing", "incomplete", "stale", "manifest"]
-)
-def test_failed_commit_preserves_committed_generation(
-    tmp_path: Path, failure: str
-) -> None:
-    ws = _json_workspace(tmp_path)
-    drive = FakeDrive(tmp_path / "drive")
-    expected = drive.commit(ws, None)
-    before = dict(drive.files)
-    with pytest.raises((gws.GwsError, KeyError)):
-        drive.commit(ws, expected, failure)
-    if failure not in {"stale", "manifest"}:
-        assert [
-            row for row in drive.listing() if gws.SNAPSHOT_RE.fullmatch(row["name"])
-        ] == [expected]
-    if failure == "stale":
-        assert not any(
-            row["name"] == "workspace-20261009T000001Z.json" for row in drive.listing()
-        )
-    assert drive.durable == [expected]
-    assert all(drive.files[key] == value for key, value in before.items())
-    manifest = drive.read(expected["id"])
-    gws.restore(manifest, drive.readbacks(manifest), tmp_path / "restored")
-
-
-def test_cleanup_failure_leaves_verified_commits(tmp_path: Path) -> None:
-    ws = _json_workspace(tmp_path)
-    drive = FakeDrive(tmp_path / "drive")
-    expected = None
-    for _ in range(4):
-        expected = drive.commit(ws, expected)
-    before = dict(drive.files)
-    corrupt_id = drive.durable[0]["id"]
-    drive.files[corrupt_id] = (drive.files[corrupt_id][0], b"{}")
-    damaged = dict(drive.files)
-    with pytest.raises((gws.GwsError, KeyError)):
-        drive.cleanup()
-    assert drive.files == damaged  # no deletion until complete validation
-    drive.files[corrupt_id] = before[corrupt_id]
-    # An interrupted cleanup can leak obsolete payloads without harming latest.
-    del drive.files[corrupt_id]
-    assert expected is not None
-    manifest = drive.read(expected["id"])
-    gws.restore(manifest, drive.readbacks(manifest), tmp_path / "restored")
-
-
-def test_report_delivery_retry_after_failed_ledger_persistence(tmp_path: Path) -> None:
-    ws = _json_workspace(tmp_path)
-    report = ws / "output/report/20261009T000000Z-abcdef12.md"
-    report.write_text("canonical report\n")
-    drive = FakeDrive(tmp_path / "drive")
-    committed = drive.commit(ws, None)
-    report_id = drive.create("Web Update Report — " + report.name, report.read_bytes())
-    assert drive.read(report_id).read_bytes() == report.read_bytes()
-    gws.ledger(ws / "internal/gws/delivery.json", report, record=True)
-    with pytest.raises(gws.GwsError):
-        drive.commit(ws, committed, "incomplete")
-    manifest = drive.read(committed["id"])
-    restored = tmp_path / "retry"
-    gws.restore(manifest, drive.readbacks(manifest), restored)
-    restored_report = restored / report.relative_to(ws)
-    ledger = restored / "internal/gws/delivery.json"
-    assert not gws.ledger(ledger, restored_report, record=False)["delivered"]
-    matching = [
-        row
-        for row in drive.listing()
-        if row["name"] == "Web Update Report — " + report.name
-    ]
-    assert len(matching) == 1
-    assert drive.read(matching[0]["id"]).read_bytes() == restored_report.read_bytes()
-    gws.ledger(ledger, restored_report, record=True)
-    final = drive.commit(restored, committed)
-    assert (
-        len([
-            row
-            for row in drive.listing()
-            if row["name"] == "Web Update Report — " + report.name
-        ])
-        == 1
-    )
-    manifest = drive.read(final["id"])
-    gws.restore(manifest, drive.readbacks(manifest), tmp_path / "final")
-    assert gws.ledger(
-        tmp_path / "final/internal/gws/delivery.json",
-        tmp_path / "final" / report.relative_to(ws),
-        record=False,
-    )["delivered"]
+    assert result == {"prior_version": True}

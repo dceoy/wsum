@@ -2738,23 +2738,27 @@ def test_pdf_text_extraction_handles_visitor_and_returned_text_limits() -> None:
 
 
 @pytest.mark.parametrize(
-    ("current", "previous", "max_lines", "max_bytes"),
+    ("current", "previous", "max_lines", "max_bytes", "expected_bound"),
     [
-        ("b", "a", 1, 100),
-        ("長", "短", 20, 3),
-        ("a\n", "b\n", 20, 100),
+        ("b", "a", 1, 100, "lines"),
+        ("長", "短", 20, 3, "bytes"),
+        ("a\n", "b\n", 20, 100, None),
     ],
     ids=["line-budget", "utf8-byte-budget", "complete-diff"],
 )
 def test_bounded_diff_handles_line_and_byte_limits(
-    current: str, previous: str, max_lines: int, max_bytes: int
+    current: str,
+    previous: str,
+    max_lines: int,
+    max_bytes: int,
+    expected_bound: str | None,
 ) -> None:
-    diff, truncated = monitor._bounded_diff(  # pyright: ignore[reportPrivateUsage]
+    diff, truncated, bound = monitor._bounded_diff(  # pyright: ignore[reportPrivateUsage]
         current, previous, max_diff_lines=max_lines, max_diff_bytes=max_bytes
     )
     assert len(diff.encode()) <= max_bytes
-    if max_lines == 1 or max_bytes == 3:
-        assert truncated
+    assert bound == expected_bound
+    assert truncated is (expected_bound is not None)
 
 
 def test_utf8_prefix_empty_and_complete_prefix() -> None:

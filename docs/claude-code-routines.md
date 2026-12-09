@@ -16,8 +16,8 @@ Drive Markdown file URL/ID. Inline `Common context:` and multiple sources
 are unsupported; context is not required.
 
 The runtime needs Python 3.11+ with `pypdf`, local scratch space, the
-installed skills, authenticated Drive access, Sheets cell reads for
-Spreadsheet targets, and the host agent's Web fetch tool, which reads every
+installed skills, the Google Drive connector (and the Docs/Sheets
+connectors for context or a selected tab), and the host agent's Web fetch tool, which reads every
 monitored page and linked document (the bundled scripts make no network
 requests). A search
 tool helps with external verification but is not required for fact-only
@@ -32,127 +32,99 @@ Output: <DRIVE_FOLDER_URL>
 Context source: <OPTIONAL_DOC_OR_DRIVE_MD_URL>
 ```
 
-The optional last line may be omitted. The skill selects the first grid tab
-and full used range for Sheets input. No manual A1 range is needed.
+The optional last line may be omitted. The skill exports the first worksheet
+of a Spreadsheet as CSV through Drive and cross-checks it against the Sheets
+`get_values` reading of the same tab; any mismatch fails closed. No tab name
+or A1 range is needed.
 
-## Text persistence operations
+## Drive persistence
 
-Use the existing authorized Google connector plus local Python only. No
+Use the existing authorized Google connectors plus local Python only. No
 Cloud Run, extra Drive API credentials, Apps Script or server is needed.
-See the [skill](../skills/web-update-report-gws/SKILL.md#google-drive-connector-text-transport-cowork-compatible).
+See the [skill](../skills/web-update-report-gws/SKILL.md#google-connector-transport).
 
-New checkpoints use **small immutable JSON state** (`wsum-json-1`)
-containing inline short text and content-addressed references to
-large/snapshot objects. Objects are gzip-compressed and Base64-encoded
-**as text**, split into bounded hash-linked JSON text chunks. Unlike
-the old approach, **unchanged objects are reused across generations**.
-The entire Workspace is not tarred or re-uploaded on every operation.
+Each checkpoint is **one immutable file**
+`workspace-<YYYYMMDDTHHMMSSZ>-<sha256>.json.gz` (`wsum-snap-1`): gzip of a
+canonical JSON list of every `output/` and `internal/` file with its text,
+size, SHA-256 and (for baselines) exact `mtime_ns`. The SHA-256 of the
+compressed bytes is part of the name, so a download is checked against an
+independent digest.
 
-The upload path for the JSON checkpoint and all new chunks is
-`transfer-text` → `create_file.textContent` with MIME type
-`text/plain` and Google-native conversion disabled. It does **not**
-upload using `base64Content`. The connector's download response remains
-Base64-wrapped, so use `transfer-decode` against the independent source
-file size and SHA-256 to validate every exact-ID readback. Current snapshots require the `wsum-json-1` format; other formats are rejected.
+1. Resolve the bound output folder and immutable `wsum-text.binding.json`.
+   List `workspaces/`, select the active generation with `gws.py snapshots`,
+   download it, and `restore` into a new directory. Validate the delivery
+   ledger before any monitoring work.
+2. Project current Spreadsheet or CSV input and run the bundled core with
+   the synchronous checkpoint after every `pending`, `check`, `ingest`,
+   `discard` and `finalize` transition.
+3. Checkpoint: re-list, `next-generation` (stale active snapshot fails
+   closed; unchanged workspace skips the upload), `pack`, `create_file` with
+   the printed file-reference `base64Content` (`application/gzip`,
+   conversion disabled), download the new ID, `verify-download --sha256`,
+   re-list and require it to be the unique newest generation. Then trash the
+   generations beyond the newest three.
+4. Publish completed reports only after pending reviews clear: a byte-exact
+   Markdown file, verified with `verify-download` before `ledger --record`,
+   plus a Google Doc converted from it and checked with `verify-doc`; a Doc
+   failure is reported as a warning and does not block the ledger. Then
+   checkpoint again.
 
-1. Resolve the bound output folder and immutable
-   `wsum-text.binding.json`. Require full, paginated listing and verify
-   the newest checkpoint, all external chunk chains, and the local
-   delivery ledger before any new monitoring work.
-2. Project current Google Sheets or CSV input and run
-   the bundled core with the synchronous checkpoint after
-   every `pending`, `check`, `ingest`, `discard` and `finalize`
-   transition. Include failure and recovery paths.
-3. Run `next-generation` and `json-pack`. New small file contents go
-   inline into the small JSON state document. Large page snapshots
-   become separate SHA-256-addressed objects.
-4. For an unchanged object hash, inherit the head reference from a
-   **previously exact-ID-verified committed state manifest** without
-   redownloading all old chunks at every checkpoint. Build an object
-   receipt `{"head":...,"previous_manifest":"/scratch/verified-old.json"}`.
-   For newly uploaded objects use `json-link` **from last chunk to first**,
-   `textContent` and exact-ID readbacks of every new chunk; their receipts
-   use `{"head":...,"readbacks":{id:path,...}}`.
-5. Build receipts keyed by object content SHA-256. Run `json-prepare`
-   to verify fresh object chunks and to bind unchanged objects to the
-   previously committed manifest and the staged source digest.
-   Revalidate the expected active manifest immediately before commit.
-6. Upload the final `workspace-<generation>.json` by `textContent`
-   **last**. Download and validate its exact bytes, then run
-   `json-verify-commit --manifest ... --receipts ...` and re-list to
-   confirm it is uniquely newest. Use full `verify --readbacks ...`
-   for restore, not for ordinary checkpoints.
-7. Run full three-generation retention in a **separate maintenance
-   operation**, not after every core mutation. After downloading and
-   validating complete references for all generations, delete discarded
-   manifests first, then only unreferenced object chunks. Shared
-   objects referenced by retained generations must remain untouched.
-   If full verification exceeds connector limits, safely skip cleanup.
-8. Publish completed Markdown report files only after pending reviews
-   clear, with the original exact-ID readback/ledger procedure.
-   Persist ledger changes in another small JSON checkpoint.
-
-A single state document is bounded at 64 KiB; chunk size is 12 KiB
-of encoded object data. These are not connector guarantees. The transfer
-remains model-mediated; incomplete connector output or inability to read
-a chunk fails closed. Do not copy full state into the final assistant
-response. One writer per workspace; timestamp/listing checks are not locks.
+The file reference makes the connector upload the local file's own bytes, and
+downloads land on disk, so no state passes through model context. One writer
+per workspace; timestamp and listing checks are not locks.
 
 ## Failure handling
 
-Missing bound resources, Base64 relay/context limits, incomplete reads or
-listings, corrupt newest manifests, unsafe paths, missing payloads, hash
-mismatch, stale expected identity or unavailable transfer operations stop. A failure is not an empty
-first run, and no older generation is silently selected. Cleanup failures can
-leave extra files without invalidating an already verified commit.
-Monitored pages are read only with the main agent's Web fetch tool; never
-fetch them from Python or the shell, and never change or work around the
-container's network policy. Keep resolved
-context, credentials and tokens out of persisted state.
+Missing bound resources, incomplete listings or downloads, unknown files in
+`workspaces/`, digest mismatches, corrupt newest snapshots, unsafe paths and a
+stale expected identity all stop. A failure is not an empty first run, and no
+older generation is silently selected. Cleanup failures can leave extra files
+without invalidating an already verified commit. Monitored pages are read only
+with the main agent's Web fetch tool; never fetch them from Python or the
+shell, and never change or work around the container's network policy. Keep
+resolved context, credentials and tokens out of persisted state.
 
-## Redundant checkpoint elimination
+## Offline tests
 
-For each persistence handoff, re-list the Drive workspace and call `next-generation` with `--workspace` and the most recent verified `--manifest` (omit the manifest on first creation). This single preflight checks the Drive active identity and returns `changed`. A false result skips staging and upload; stale identity and invalid state always fail closed. Core pending reviews, reports, evidence, and durable file paths remain unchanged.
+`tests/test_gws.py` covers deterministic packing, byte-exact restore with
+`mtime_ns`, tampered, corrupt and unsafe snapshots, listing and retention
+rules, the stale-writer guard, a two-session lifecycle against an in-memory
+Drive, Spreadsheet export projection, context normalization, Google Doc text
+verification against a captured live export, and report delivery retry after
+a failed ledger checkpoint. No Google credentials are used.
 
-## Reusing verified content objects during staging
+## Claude Code on the web profile
 
-On a changed workspace, pass the last exact-ID-verified committed manifest to `json-pack --previous-manifest`; omit it for a fresh workspace. Previously committed large objects are content-hashed but are not recompressed into redundant local fragments. New objects still follow the original chunk upload and verification flow; the committed JSON checkpoint schema is unchanged.
+Claude Code on the web is a supported runtime profile for
+`web-update-report-gws`. Status reflects one live session on 2026-12-07.
 
-## Offline verification and live follow-up
+**Verified live:**
 
-`tests/test_gws.py` covers current JSON checkpoints,
-deduplicated objects and corrupt readbacks. The tests use
-local synthetic files for deterministic packing,
-exact hash checks, fresh-workspace restore, repeated commits, three-generation
-retention and injected failures. No Google credentials are used.
+- The repository's skills are visible through `.claude/skills`.
+- `python -m pip install "pypdf>=6.21.1,<8"` succeeds from PyPI. Install it
+  at the start of every session: packages and local files do not survive the
+  session, so durable state lives only in Drive.
+- Drive `create_file` with a file-reference `base64Content` and
+  `download_file_content` round-trip byte-exact (SHA-256) for a 159 KB UTF-8
+  text and a 130 KB gzip file; folder creation, `parentId` listing and
+  `trash_file` work.
+- A Spreadsheet's first tab exports as CSV to disk exactly and matches the
+  Sheets `get_values` reading of that tab (a truncated export was rejected); a Google Doc
+  exports as `text/plain` for context; a Markdown upload with conversion
+  enabled becomes a Google Doc whose `text/markdown` export passes
+  `verify-doc`.
+- End to end: targets from a Spreadsheet, context from a Google Doc, state
+  committed in one session and restored in fresh workspaces from the Drive
+  listing alone, a baseline, an unchanged run and a material change with
+  checkpoints after each mutating command, report delivery as Markdown file
+  plus Google Doc with read-back verification, ledger record, and
+  three-generation retention.
+- The container reaches `pypi.org` and `raw.githubusercontent.com`; Google
+  APIs answer 401 without credentials and other hosts are blocked. The skills
+  never fetch monitored pages from the container.
 
-**Live connector compatibility has not been tested.** Model relay is bounded
-by tool/context size and cannot stream large files. Original Drive CSV bytes
-have size-only provenance without source checksum. Implementation, PR review
-and merge do not require live access. In an authorized Claude Code web/Routines
-environment, verify actual text create/read-back with Unicode, CRLF, BOM and no
-final newline, manifest-last commit, report delivery and fresh-session restore.
-If any required operation is unavailable or transforms bytes, document it and
-fail closed without claiming compatibility. Exercise a partial upload, corrupt
-read-back and stale session; previous committed generations must remain usable.
-
-## Cowork on the web + trusted network profile
-
-Claude Cowork / Claude Code on the web with the **trusted** network policy is a
-supported runtime profile for `web-update-report-gws`.
-
-**What the runtime provides.** A Linux container with Python and local scratch
-space, scoped to one session: installed packages and local files do not
-survive it, so durable state lives only in Drive. Install the dependency at
-the start of every session (PyPI is on the trusted allowlist):
-
-```bash
-python -m pip install "pypdf>=6.21.1,<8"
-```
-
-**Monitored pages: main-agent Web fetch only.** The trusted policy refuses
-monitored websites to processes in the container, and the skills never try:
-core `check --agent-fetch` fetches nothing and returns each due target as
+**Monitored pages: main-agent Web fetch only.** Core `check --agent-fetch`
+fetches nothing and returns each due target as
 
 ```json
 {
@@ -166,24 +138,41 @@ core `check --agent-fetch` fetches nothing and returns each due target as
 }
 ```
 
-The core reads `url` with the host's Web fetch tool (which runs
-outside the container's sandboxed network under its own policy), saves the
-verbatim page text and its link list to scratch files, and records them with
-core `ingest`. When a changed page has newly added links, `ingest` records
-nothing and returns `agent_links_required` with the URLs; the agent fetches
-those with Web fetch too, lists them (or their failures) in a
-`--linked-documents` manifest and repeats `ingest`. The wrapper persists after
-every `check` and `ingest`. `ingest` validates source URLs offline, so the
-scripts make no DNS lookups or connections. No custom allowlist, proxy change
-or link-depth change is needed, and nothing changes or works around the
-network policy. If Web fetch is unavailable or refuses a URL, that target or
-linked document fails and its baseline is unchanged.
+The agent reads `url` with the host's Web fetch tool (in this environment the
+`web-fetch` subagent), saves the page text and its link list to scratch
+files, and records them with core `ingest`; newly added links come back as
+`agent_links_required` and are fetched the same way. Observed behaviour:
 
-Web fetch tools usually return extracted (sometimes model-processed) text
-rather than raw bytes, so snapshots are text-based: no PDF parsing of the raw
-file, and a tool whose output varies between reads can produce spurious diffs
-that materiality review should dismiss. Ask for the same verbatim text on
-every run to keep snapshots stable.
+- Web fetch reaches only hosts its own policy allows. `raw.githubusercontent.com`,
+  `pypi.org` and `github.com` worked; `docs.python.org`, `w3.org`, `arxiv.org`
+  and `example.com` failed with a lookup error. A refused fetch leaves the
+  baseline unchanged and is recorded with `workspace.py record-failure`.
+- Fetch text is model-mediated and not reliably verbatim. A 96-character
+  plain-text page came back verbatim, but the same page at 205 characters
+  came back as a summary (the fetcher cited quote limits for sources that are
+  not pre-approved), HTML is converted to Markdown, and a large page was
+  truncated. Snapshots compare fetch output, not source bytes. That live run
+  predates the fidelity gate and reported the change with the summary noted
+  under limitations; the skills now ingest such a read with
+  `--fidelity partial`, which records `fetch_incomplete` and never a baseline
+  or `unchanged`.
+- Web fetch caches a URL for about 15 minutes, so a change made within that
+  window is seen on a later run, not the current one.
+
+**Covered by tests, not yet run live:** the `--fidelity` gate, labelled link
+lists, the baseline registry (a lost snapshot fails closed instead of
+re-baselining), run manifests with `record-failure` and `close-run` (a run
+publishes only when every requested target has an outcome, and its report
+states its coverage, listing targets it did not observe), and evidence-bound
+material decisions (the report must cite the monitored URL and quote excerpts
+from the retained added text, with removed text quoted as `Removed: …`; a
+passage present in both versions never counts, even when a long page is
+diffed by line set).
+
+**Not verified:** the environment's network-policy name (the lookup was not
+completed), scheduled Routines and unattended runs, Drive CSV and Drive
+Markdown context inputs on this profile, PDF targets, linked-document rounds,
+workspaces near the size limits, and concurrent writers.
 
 **Direct CLI mode (not used by the skills).** Without `--agent-fetch`,
 `workspace.py check` still fetches targets itself. `monitor.py` then selects
@@ -192,12 +181,3 @@ using a CONNECT tunnel with end-to-end TLS for `https://` targets; DNS and
 destination-IP enforcement for hostnames are delegated to the proxy. A proxy
 HTTP 403 is reported as `agent_fetch_required` with `reason: egress_denied`,
 and an origin HTTP 403 as `reason: http_403`.
-
-**Drive state** is handled exactly as above through the claude.ai Drive
-connector.
-
-**Status: unverified.** The G0–G5 live gates — connector byte-exact
-round-trip, Web fetch → `ingest` of targets and linked documents,
-cross-session restore and an unattended run — have **not** been verified
-against a live Cowork web session. Offline unit tests cover agent-mode
-`check`/`ingest` and the linked-documents manifest with local files.

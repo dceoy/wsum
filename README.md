@@ -53,9 +53,9 @@ Targets: <LOCAL_CSV_OR_DRIVE_CSV_OR_GOOGLE_SHEET>
 Output: <EXISTING_DEDICATED_DRIVE_FOLDER>
 ```
 
-The wrapper restores small JSON checkpoints and content-addressed page objects, validates the current target table, runs its bundled monitor/research/finalize workflow, checkpoints core operations, and delivers **completed** Markdown reports through Drive. Unchanged large objects are reused across checkpoints, and only new objects are chunked for textContent transport. Optional context is one explicit Google Doc/Drive Markdown `Context source:`; inline context and local Markdown paths are **not** supported by this wrapper.
+The wrapper restores the newest verified workspace snapshot (one immutable gzip file per generation in Drive), validates the current target table, runs its bundled monitor/research/finalize workflow, checkpoints core operations, and delivers **completed** reports to Drive as a byte-exact Markdown file plus a Google Doc copy. Uploads use connector file references and downloads land on disk, so no state passes through model context. Optional context is one explicit Google Doc/Drive Markdown `Context source:`; inline context and local Markdown paths are **not** supported by this wrapper.
 
-See the [GWS Skill](skills/web-update-report-gws/SKILL.md) and [Claude Code Routines runbook](docs/claude-code-routines.md) for folder binding, JSON state/Drive textContent transport, exact-byte verification, recovery, and limits. Legacy `wsum-text-1` folders require external migration or a fresh workspace. **Live Cowork/Routines connector round trips remain unverified**; offline connector tests are not an operational guarantee.
+See the [GWS Skill](skills/web-update-report-gws/SKILL.md) and [Claude Code Routines runbook](docs/claude-code-routines.md) for folder binding, snapshot transport, exact-byte verification, recovery, and limits. Earlier `wsum-text-1` and `wsum-json-1` folders require a fresh workspace. The Claude Code on the web profile was verified live end to end in one session; scheduled Routines and the other items listed in the runbook remain unverified.
 
 ## How it works
 

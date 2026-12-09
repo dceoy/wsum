@@ -245,7 +245,10 @@ def test_finalize_material_review_promotes_and_writes_report(tmp_path: Path) -> 
             "target_id": "example",
             "revision": "a" * 32,
             "material": True,
-            "report": "## Example\n\nPricing changed.\n",
+            "report": (
+                "## Example\n\nPricing changed at https://example.com/.\n\n> new\n"
+            ),
+            "evidence": ["new"],
         },
     )
 
@@ -253,7 +256,7 @@ def test_finalize_material_review_promotes_and_writes_report(tmp_path: Path) -> 
     assert result["action"] == "finalized"
     assert result["report_path"] == str(report)
     assert report.exists()
-    assert "Pricing changed." in report.read_text()
+    assert "Pricing changed at" in report.read_text()
     assert snapshot.read_text() == "new\n"
     assert not candidate.exists()
     assert not metadata.exists()
@@ -272,7 +275,11 @@ def test_finalize_non_material_truncated_diff_stops(tmp_path: Path) -> None:
         {"target_id": "example", "revision": "a" * 32, "material": False},
     )
 
-    assert result == {"action": "manual_review_required", "target_id": "example"}
+    assert result == {
+        "action": "manual_review_required",
+        "target_id": "example",
+        "required": ["accept_truncated"],
+    }
     assert metadata.exists()
     assert candidate.exists()
     assert snapshot.read_text() == "old\n"
@@ -306,7 +313,8 @@ def test_finalize_cleanup_failure_is_retryable(
         "target_id": "example",
         "revision": "a" * 32,
         "material": True,
-        "report": "## Example\n\nRetry cleanup.\n",
+        "report": "## Example\n\nRetry cleanup for https://example.com/.\n\n> new\n",
+        "evidence": ["new"],
     }
     failed = False
 
@@ -342,7 +350,7 @@ def test_finalize_cleanup_failure_is_retryable(
     assert (state / "recovery" / "example.json").exists()
     assert snapshot.read_text(encoding="utf-8") == "new\n"
     report = tmp_path / "output" / "report" / f"{_RUN_ID}.md"
-    assert "Retry cleanup." in report.read_text(encoding="utf-8")
+    assert "Retry cleanup for" in report.read_text(encoding="utf-8")
 
     result = finalize(tmp_path, decision)
 
@@ -408,6 +416,7 @@ def test_finalize_rejects_stale_review_revision(tmp_path: Path) -> None:
                 "revision": first_revision,
                 "material": True,
                 "report": "# Stale\n",
+                "evidence": ["new"],
             },
         )
 
@@ -439,7 +448,8 @@ def test_finalize_material_snapshot_conflict_does_not_write_report(
             "target_id": "example",
             "revision": "a" * 32,
             "material": True,
-            "report": "# Candidate\n",
+            "report": "# Candidate https://example.com/\n\n> new\n",
+            "evidence": ["new"],
         },
     )
 
@@ -459,29 +469,40 @@ def test_finalize_report_failure_can_be_retried(
     write_report = workspace._write_report
     write_attempts = 0
 
-    def fail_once(root: Path, run_id: str, target_id: str, report: str) -> Path:
+    def fail_once(
+        root: Path, run_id: str, target_id: str, report: str, replaces: str | None
+    ) -> Path:
         nonlocal write_attempts
         write_attempts += 1
         if write_attempts == 1:
             message = "cannot write report"
             raise WorkspaceError(message)
-        return write_report(root, run_id, target_id, report)
+        return write_report(root, run_id, target_id, report, replaces)
 
     monkeypatch.setattr(workspace, "_write_report", fail_once)
     decision = {
         "target_id": "example",
         "revision": "a" * 32,
         "material": True,
-        "report": "## Example\n\nPricing changed.\n",
+        "report": "## Example\n\nPricing changed at https://example.com/.\n\n> new\n",
+        "evidence": ["new"],
     }
 
     with pytest.raises(WorkspaceError, match="cannot write report"):
         finalize(tmp_path, decision)
 
+    # The accepted decision was recorded before the baseline advanced, so
+    # only that exact decision can complete it.
     assert snapshot.read_text() == "new\n"
     assert metadata.exists()
     assert candidate.exists()
-    assert not (tmp_path / "output" / "report").exists()
+    assert not (tmp_path / "output" / "report" / f"{_RUN_ID}.md").exists()
+    with pytest.raises(WorkspaceError, match="does not match the accepted decision"):
+        finalize(tmp_path, {**decision, "report": "https://example.com/ > new"})
+    with pytest.raises(WorkspaceError, match="does not match the accepted decision"):
+        finalize(
+            tmp_path, {"target_id": "example", "revision": "a" * 32, "material": False}
+        )
 
     result = finalize(tmp_path, decision)
 
@@ -643,9 +664,10 @@ def test_ingest_agent_fetch_uses_normal_monitor_flow(
         tmp_path,
         tmp_path / "targets.csv",
         target_id=str(target["target_id"]),
-        run_id=_RUN_ID,
+        run_id=_open_run(tmp_path, tmp_path / "targets.csv"),
         input_path=fetched,
         source_url=source_url,
+        link_depth=0,
     )
 
     assert result["action"] == "baseline_created"
@@ -689,9 +711,10 @@ def test_ingest_agent_fetch_rejects_unsafe_source_urls(
             tmp_path,
             targets,
             target_id=str(target["target_id"]),
-            run_id=_RUN_ID,
+            run_id=_open_run(tmp_path, targets),
             input_path=fetched,
             source_url=source_url,
+            link_depth=0,
         )
 
 
@@ -924,7 +947,10 @@ def test_manifest_unchanged_transition_preserves_raw_baseline_for_finalize(
                 "target_id": target_id,
                 "revision": changed["revision"],
                 "material": True,
-                "report": "## Example\n\nRelease notes changed.\n",
+                "report": (
+                    "## Example\n\nhttps://example.com/\n\n> Updated release notes\n"
+                ),
+                "evidence": ["Updated release notes"],
             },
         )["action"]
         == "finalized"
@@ -1002,7 +1028,7 @@ def test_manifest_credentials_do_not_modify_baseline(
     assert workspace.pending_reviews(tmp_path)["reviews"] == []
 
 
-def test_ingest_agent_fetch_without_link_manifest_marks_evidence_incomplete(
+def test_ingest_agent_fetch_without_link_manifest_records_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     targets = tmp_path / "targets.csv"
@@ -1039,12 +1065,17 @@ def test_ingest_agent_fetch_without_link_manifest_marks_evidence_incomplete(
         content_type="text/plain",
     )
 
-    assert review["action"] == "review"
-    assert review["link_review"] == {
-        "documents": [],
-        "omitted": 0,
-        "incomplete": True,
+    assert review == {
+        "action": "fetch_incomplete",
+        "reason": "links_missing",
+        "run_id": required["run_id"],
+        "target_id": required["target_id"],
+        "name": "Example",
     }
+    state = tmp_path / "internal" / "state"
+    assert not (state / "pending").exists() or not any((state / "pending").iterdir())
+    snapshot = state / "snapshots" / f"{required['target_id']}.txt"
+    assert "New release notes" not in snapshot.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("mode", ["inactive", "pending"], ids=["inactive", "pending"])
@@ -1067,7 +1098,7 @@ def test_ingest_agent_fetch_rejects_invalid_state(tmp_path: Path, mode: str) -> 
             tmp_path,
             tmp_path / "targets.csv",
             target_id=str(target["target_id"]),
-            run_id=_RUN_ID,
+            run_id=_open_run(tmp_path, tmp_path / "targets.csv"),
             input_path=fetched,
         )
 
@@ -1148,18 +1179,18 @@ def test_check_reuses_pending_target_and_fetches_other_targets(
 
 
 @pytest.mark.parametrize(
-    ("targets_csv", "expected_action", "expected_monitor_calls"),
+    ("targets_csv", "expected_actions", "expected_monitor_calls"),
     [
-        ("Example,https://example.com/,pricing,false\n", "skipped", 0),
-        ("Other,https://example.org/,,true\n", "unchanged", 1),
+        ("Example,https://example.com/,pricing,false\n", ["review", "skipped"], 0),
+        ("Other,https://example.org/,,true\n", ["review", "unchanged"], 1),
     ],
     ids=["disabled", "removed"],
 )
-def test_check_discards_stale_pending_target(
+def test_check_keeps_inactive_target_review_until_discarded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     targets_csv: str,
-    expected_action: str,
+    expected_actions: list[str],
     expected_monitor_calls: int,
 ) -> None:
     _write_targets(tmp_path / "targets.csv", targets_csv)
@@ -1185,7 +1216,13 @@ def test_check_discards_stale_pending_target(
     outcomes = cast("list[dict[str, object]]", result["targets"])
 
     assert calls == expected_monitor_calls
-    assert [str(item["action"]) for item in outcomes] == [expected_action]
+    assert [str(item["action"]) for item in outcomes] == expected_actions
+    # The review may hold the only copy of a transient change: it is kept
+    # and flagged until the caller discards it explicitly.
+    assert outcomes[0]["target_inactive"] is True
+    assert metadata.exists()
+    assert candidate.exists()
+    assert workspace.discard_pending(tmp_path, "example")["action"] == "discarded"
     assert not metadata.exists()
     assert not candidate.exists()
     assert snapshot.read_text(encoding="utf-8") == "old\n"
@@ -1597,7 +1634,10 @@ def test_finalize_rejects_decision_mismatch_for_pending_cleanup(
         "target_id": "example",
         "revision": "a" * 32,
         "material": True,
-        "report": "## Example\n\nOriginal decision.\n",
+        "report": (
+            "## Example\n\nOriginal decision for https://example.com/.\n\n> new\n"
+        ),
+        "evidence": ["new"],
     }
 
     error_message = "injected cleanup failure"
@@ -1935,7 +1975,7 @@ def test_pending_reviews_grouped_without_targets_uses_persisted_context(
                 "enabled": True,
             }
         ],
-        "diff": "persisted diff",
+        "diff": "@@ -1 +1 @@\n+persisted diff",
     })
     metadata.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -1950,7 +1990,7 @@ def test_pending_reviews_grouped_without_targets_uses_persisted_context(
     assert (
         cast("list[dict[str, object]]", review["interests"])[0]["keywords"] == "pricing"
     )
-    assert review["diff"] == "persisted diff"
+    assert review["diff"] == "@@ -1 +1 @@\n+persisted diff"
 
 
 def test_pending_review_rejects_candidate_hash_mismatch(tmp_path: Path) -> None:
@@ -2112,7 +2152,11 @@ def test_write_report_replaces_existing_target_section(tmp_path: Path) -> None:
         tmp_path, _RUN_ID, "example", "## Example\n\nOld report.\n"
     )
 
-    workspace._write_report(tmp_path, _RUN_ID, "example", "## Example\n\nNew report.\n")  # pyright: ignore[reportPrivateUsage]
+    # A section is replaced only when it is the one named as stale.
+    stale = workspace._text_sha256("## Example\n\nOld report.")  # pyright: ignore[reportPrivateUsage]
+    workspace._write_report(  # pyright: ignore[reportPrivateUsage]
+        tmp_path, _RUN_ID, "example", "## Example\n\nNew report.\n", stale
+    )
 
     content = destination.read_text()
     assert "Old report." not in content
@@ -2400,6 +2444,8 @@ def test_promote_snapshot_fsyncs_snapshot_directories(
         state,
         state / "observations",
         state / "snapshots",
+        state,
+        state / "baselines",
     ]
     assert fsynced == expected
 
@@ -3038,11 +3084,14 @@ def test_main_ingest_dispatches_agent_fetch(
             "https://redirected.example/current",
             "--links",
             str(links),
+            "--fidelity",
+            "verbatim",
         ])
         == 0
     )
     captured = capsys.readouterr()
     assert '"action": "unchanged"' in captured.out
+    assert received["fidelity"] == "verbatim"
     assert received["source_url"] == "https://redirected.example/current"
     assert received["links_path"] == links
     assert not captured.err
@@ -3476,7 +3525,7 @@ def test_report_write_validates_and_persists_atomically(
         else:
             calls = 0
 
-            def mismatch(_path: Path, _description: str) -> bytes:
+            def mismatch(*_args: object) -> bytes:
                 nonlocal calls
                 calls += 1
                 return b"bad"
@@ -4632,48 +4681,6 @@ def test_finalize_rejects_pending_target_id_mismatch(
         workspace.finalize(root, decision)
 
 
-def test_finalize_checks_report_path_after_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path
-    state = root / "internal" / "state"
-    state.mkdir(parents=True)
-    pending = {
-        "target_id": "example",
-        "revision": _REVISION,
-        "run_id": _RUN_ID,
-        "expected_sha256": None,
-        "candidate_sha256": "b" * 64,
-        "diff_truncated": False,
-    }
-    monkeypatch.setattr(workspace, "_read_pending", lambda *_args: pending)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    monkeypatch.setattr(
-        workspace,
-        "_promote_snapshot",
-        lambda *_args, **_kwargs: {"action": "snapshot_promoted"},  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    )
-    monkeypatch.setattr(
-        workspace,
-        "_write_report",
-        lambda *_args: root / "output" / "report" / "actual.md",  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    )
-    monkeypatch.setattr(workspace, "_write_recovery_record", lambda *_args: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    monkeypatch.setattr(workspace, "_complete_cleanup_record", lambda *_args: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    monkeypatch.setattr(
-        workspace,
-        "_finalized_result",
-        lambda *_args: {"action": "finalized", "report_path": "wrong"},  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    )
-    decision = {
-        "target_id": "example",
-        "revision": _REVISION,
-        "material": True,
-        "report": "material update",
-    }
-    with pytest.raises(WorkspaceError, match="finalized report path mismatch"):
-        workspace.finalize(root, decision)
-
-
 def test_read_decision_returns_mapping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5231,7 +5238,8 @@ def test_link_review_transaction_survives_resume_and_promotes_identity_baseline(
         "material": material,
     }
     if material:
-        decision["report"] = "## Release\n\nRelease details.\n"
+        decision["report"] = "## Release\n\nhttps://example.com/\n\n> new\n"
+        decision["evidence"] = ["new"]
     expected_action = (
         "manual_review_required" if failed and not material else "finalized"
     )
@@ -5239,7 +5247,8 @@ def test_link_review_transaction_survives_resume_and_promotes_identity_baseline(
     if expected_action == "manual_review_required":
         decision.update({
             "material": True,
-            "report": "## Release\n\nRelease details.\n",
+            "report": "## Release\n\nhttps://example.com/\n\n> new\n",
+            "evidence": ["new"],
         })
         assert finalize(tmp_path, decision)["action"] == "finalized"
     if not failed and not material:
@@ -5673,7 +5682,7 @@ def test_metadata_changes_replace_context_without_rewriting_transaction(
     ],
     ids=["removed", "all-disabled"],
 )
-def test_valid_inactive_configuration_has_no_interests_and_check_discards(
+def test_valid_inactive_configuration_has_no_interests_and_check_keeps_it(
     tmp_path: Path, rows: str
 ) -> None:
     target_id, metadata, candidate, snapshot = _create_interest_review(tmp_path)
@@ -5686,7 +5695,12 @@ def test_valid_inactive_configuration_has_no_interests_and_check_discards(
     )[0]
     assert review["interests"] == []
     assert metadata.exists()
-    check(tmp_path, tmp_path / "targets.csv")
+    retained = cast(
+        "list[dict[str, object]]", check(tmp_path, tmp_path / "targets.csv")["targets"]
+    )
+    assert retained[0]["target_inactive"] is True
+    assert metadata.exists()
+    workspace.discard_pending(tmp_path, target_id)
     assert not metadata.exists()
     assert not candidate.exists()
     assert snapshot.read_bytes() == b"old\n"
@@ -5898,7 +5912,11 @@ def test_shared_url_fetch_and_finalization_use_one_transaction_and_section(
         "target_id": review["target_id"],
         "revision": review["revision"],
         "material": True,
-        "report": "## API\n\nBreaking API change affects the API interest.\n",
+        "report": (
+            "## API\n\nBreaking API change affects the API interest "
+            "(https://vendor.example/updates).\n\n> Breaking API change\n"
+        ),
+        "evidence": ["Breaking API change"],
     }
     result = finalize(tmp_path, decision)
     report = Path(str(result["report_path"])).read_text(encoding="utf-8")
@@ -6004,7 +6022,7 @@ def test_check_reconciliation_uses_one_configuration_snapshot(
             "list[dict[str, object]]",
             check(tmp_path, tmp_path / "targets.csv")["targets"],
         )[0]["action"]
-        == "skipped"
+        == "review"
     )
     assert calls == 1
 
@@ -6105,7 +6123,7 @@ def test_agent_mode_ingest_collects_linked_documents_from_the_agent(  # ruff: ig
             tmp_path,
             targets,
             target_id=target_id,
-            run_id=_RUN_ID,
+            run_id=_open_run(tmp_path, targets),
             input_path=write("page.txt", page),
             links_path=write("links.json", links),
             link_depth=2,
@@ -6136,12 +6154,14 @@ def test_agent_mode_ingest_collects_linked_documents_from_the_agent(  # ruff: ig
         "url": child,
         "input": str(write("child.txt", "Release notes\n")),
         "content_type": "text/plain",
+        "fidelity": "verbatim",
         "links": str(write("child-links.json", [nested])),
     }
     broken_entry = {
         "url": broken,
         "input": str(write("broken.txt", "Signed\n")),
         "content_type": "text/plain",
+        "fidelity": "verbatim",
         "source_url": "https://cdn.example.com/a?token=abc",
     }
     gone_entry = {"url": gone, "error": "HTTP 404"}
@@ -6154,6 +6174,7 @@ def test_agent_mode_ingest_collects_linked_documents_from_the_agent(  # ruff: ig
         "url": nested,
         "input": str(write("nested.txt", "Details\n")),
         "content_type": "text/plain",
+        "fidelity": "verbatim",
         "source_url": nested,
     }
     review = ingest(page, links, [*entries, nested_entry])
@@ -6169,12 +6190,14 @@ def test_agent_mode_ingest_collects_linked_documents_from_the_agent(  # ruff: ig
                 "source_url": child,
                 "text": "Release notes\n",
                 "truncated": False,
+                "fidelity": "verbatim",
             },
             {
                 "url": nested,
                 "source_url": nested,
                 "text": "Details\n",
                 "truncated": False,
+                "fidelity": "verbatim",
             },
         ],
         "omitted": 0,
@@ -6216,7 +6239,7 @@ def test_agent_linked_documents_manifest_is_validated(
             tmp_path,
             targets,
             target_id=str(load_targets(targets)[0]["target_id"]),
-            run_id=_RUN_ID,
+            run_id=_open_run(tmp_path, targets),
             input_path=page,
             linked_documents_path=manifest,
         )
@@ -6246,6 +6269,7 @@ def test_agent_text_linked_document_without_links_blocks_deeper_completeness(
         "url": child,
         "input": str(scratch / "child.txt"),
         "content_type": "text/plain; charset=utf-8",
+        "fidelity": "verbatim",
     }
     if entry_extra:
         entry["links"] = str(scratch / "child-links.json")
@@ -6260,7 +6284,7 @@ def test_agent_text_linked_document_without_links_blocks_deeper_completeness(
                 tmp_path,
                 targets,
                 target_id=target_id,
-                run_id=_RUN_ID,
+                run_id=_open_run(tmp_path, targets),
                 input_path=scratch / "page.txt",
                 links_path=scratch / "links.json",
                 link_depth=2,
@@ -6273,3 +6297,26 @@ def test_agent_text_linked_document_without_links_blocks_deeper_completeness(
     pending = workspace.pending_reviews(tmp_path, targets=targets, target_id=target_id)
     reviews = cast("list[dict[str, Any]]", pending["reviews"])
     assert reviews[0]["link_review"]["incomplete"] is expected_incomplete
+
+
+def _open_run(root: Path, targets: Path, run_id: str = _RUN_ID) -> str:
+    """Record a run manifest requesting every active target, as check would.
+
+    Returns:
+        The run ID, for passing straight to ``ingest_agent_fetch``.
+    """
+    state = root / "internal" / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    workspace._write_run_manifest(
+        state,
+        {
+            "schema": "wsum.run/1",
+            "run_id": run_id,
+            "targets": {
+                str(target["target_id"]): {"name": str(target["name"]), "outcome": None}
+                for target in workspace.load_targets(targets)
+                if target["action"] != "skip_disabled"
+            },
+        },
+    )
+    return run_id

@@ -7,6 +7,7 @@ import base64
 import csv
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import sys
 import tempfile
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic, time_ns
@@ -38,10 +40,39 @@ _OBSERVATION_BINDINGS = (
     "pending_baseline_mtime_ns",
 )
 _MAX_OBSERVATION_BYTES = 1024
+_BASELINE_DIR = "baselines"
+_RUN_DIR = "runs"
+_RUN_SCHEMA = "wsum.run/2"
+# Earlier manifests were written before a later check marked handed-off
+# entries, so their recorded outcomes cannot prove they are still current.
+_LEGACY_RUN_SCHEMA = "wsum.run/1"
+_MAX_RUN_MANIFEST_BYTES = 4 * 1024 * 1024
+_MAX_SNAPSHOT_BYTES = 40 * 1024 * 1024
+# Report sections share the snapshot limit; the coverage section closing adds
+# renders the run manifest's entries in fewer bytes than the manifest holds.
+_MAX_REPORT_BYTES = _MAX_SNAPSHOT_BYTES + _MAX_RUN_MANIFEST_BYTES + 64 * 1024
+_OBSERVED_OUTCOMES = frozenset({"baseline_created", "unchanged", "review"})
+_UNOBSERVED_OUTCOMES = frozenset({
+    "discarded",
+    "error",
+    "fetch_incomplete",
+    "removed",
+    "snapshot_conflict",
+    "superseded",
+})
+_HANDED_OFF_OUTCOMES = frozenset({"removed", "superseded"})
+_MAX_OUTCOME_REASON_CHARS = 500
+_LEGACY_SUPERSEDED = "observed by run "
+_FETCH_FIDELITIES = ("verbatim", "partial")
+_MAX_EVIDENCE_EXCERPTS = 20
+_MAX_EVIDENCE_CHARS = 2_000
+_REMOVED_PREFIX = "Removed: "
+_COVERAGE_START = "<!-- wsum:coverage:start -->"
+_COVERAGE_END = "<!-- wsum:coverage:end -->"
+_UNRECORDED_HEADING = "## Run coverage not recorded"
 _REPORT_DIR = "report"
 _PENDING_RECOVERY_DIR = "recovery"
 _MAX_CSV_BYTES = 1024 * 1024
-_MAX_SNAPSHOT_BYTES = 40 * 1024 * 1024
 _MAX_RECOVERY_RECORD_BYTES = 3 * _MAX_SNAPSHOT_BYTES + 1024 * 1024
 _REQUIRED_FIELDS = {"name", "url"}
 _INTEREST_TEXT_FIELDS = {"name", "publisher", "category", "keywords"}
@@ -69,13 +100,23 @@ _MAX_AGENT_MANIFEST_ENTRIES = 500
 _MAX_AGENT_ERROR_CHARS = 500
 _HTTP_FORBIDDEN = 403
 _NAVIGATION_HASH_RE = re.compile(
-    r"^\[(?:a|area|link):(?:href|url):sha256:([a-f0-9]{64})\]$", re.MULTILINE
+    r"^\[(?:a|area|link):(?:href|url):sha256:([a-f0-9]{64})"
+    r"(?::(?:label|text):sha256:[a-f0-9]{64})?\]$",
+    re.MULTILINE,
 )
 _PENDING_FIELDS = _PENDING_BASE_FIELDS | _PENDING_TEXT_FIELDS | {"interests"}
-_PENDING_FIELD_SETS = (
-    frozenset(_PENDING_FIELDS),
-    frozenset(_PENDING_FIELDS | {"link_review"}),
+# ``diff_bound`` records which output bound cut the retained diff; reviews
+# from earlier versions lack it, so their retained diff counts as possibly cut.
+# ``settled_section`` records a person's keep/retract choice for one exact run
+# section an earlier version left without an owner.
+_PENDING_OPTIONAL_FIELDS = ("diff_bound", "link_review", "settled_section")
+_PENDING_FIELD_SETS = tuple(
+    frozenset(_PENDING_FIELDS | set(extra))
+    for size in range(len(_PENDING_OPTIONAL_FIELDS) + 1)
+    for extra in itertools.combinations(_PENDING_OPTIONAL_FIELDS, size)
 )
+_SECTION_CHOICES = ("keep", "retract")
+_DIFF_BOUNDS = (None, "lines", "bytes")
 _TARGET_ID_PART_RE = re.compile(r"[^a-z0-9]+")
 _TARGET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _RUN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
@@ -128,6 +169,22 @@ _RECEIPT_FIELDS = frozenset({
 
 class WorkspaceError(RuntimeError):
     """Expected workspace, target, state, or decision error."""
+
+
+class _UnrenderableReportError(WorkspaceError):
+    """A report section that its content alone keeps from ever being stored."""
+
+
+class _DeferredReportError(WorkspaceError):
+    """A report that fits only once other accepted decisions free room."""
+
+
+class _UnresolvedSectionError(WorkspaceError):
+    """A run section an earlier version wrote has no provable owner."""
+
+
+class _WithdrawnDecisionError(WorkspaceError):
+    """An accepted decision whose report can never be written was withdrawn."""
 
 
 def _workspace(value: str | Path) -> Path:
@@ -478,7 +535,7 @@ def _read_optional_report(path: Path) -> bytes | None:
         return None
     except OSError as exc:
         raise WorkspaceError("cannot stat report") from exc
-    return _read_text_bytes(path, "report")
+    return _read_text_bytes(path, "report", _MAX_REPORT_BYTES)
 
 
 def _render_run_report(
@@ -488,8 +545,8 @@ def _render_run_report(
     existing: bytes | None,
 ) -> str:
     marker_prefix = "<!-- wsum:target "
-    if marker_prefix in report:
-        raise WorkspaceError("report contains reserved marker")
+    if "<!-- wsum:" in report:
+        raise _UnrenderableReportError("report contains reserved marker")
     start_marker = f"{marker_prefix}{target_id}:start -->"
     end_marker = f"{marker_prefix}{target_id}:end -->"
     block = f"{start_marker}\n{report.strip()}\n{end_marker}"
@@ -513,14 +570,16 @@ def _render_run_report(
     return current.rstrip() + f"\n\n{block}\n"
 
 
-def _read_text_bytes(path: Path, description: str) -> bytes:
+def _read_text_bytes(path: Path, description: str, limit: int | None = None) -> bytes:
     try:
         info = path.lstat()
     except OSError as exc:
         raise WorkspaceError(f"cannot stat {description}") from exc
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise WorkspaceError(f"{description} must be a regular non-symlink file")
-    if info.st_size <= 0 or info.st_size > _MAX_SNAPSHOT_BYTES:
+    if limit is None:
+        limit = _MAX_SNAPSHOT_BYTES
+    if info.st_size <= 0 or info.st_size > limit:
         raise WorkspaceError(f"{description} size is invalid")
     try:
         data = path.read_bytes()
@@ -783,6 +842,484 @@ def observation_status(
     return {"targets": targets}
 
 
+def _state_subdirectory(state: Path, name: str, *, create: bool) -> Path | None:
+    """Return a validated non-symlink state subdirectory, if present."""
+    path = state / name
+    if create:
+        return _ensure_directory(path, f"{name} directory", sync_parent=True)
+    info = _optional_lstat(path, f"{name} directory")
+    if info is None:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise WorkspaceError(f"{name} directory must be a non-symlink directory")
+    return path
+
+
+def _write_state_json(path: Path, value: object, description: str) -> None:
+    """Atomically and durably replace one small JSON state file."""
+    data = (json.dumps(value, sort_keys=True, ensure_ascii=False) + "\n").encode()
+    temporary = _write_temporary_file(path, data, description)
+    try:
+        temporary.replace(path)
+    except OSError as exc:
+        raise WorkspaceError(f"cannot persist {description}") from exc
+    finally:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+    try:
+        _fsync_directory(path.parent)
+    except OSError as exc:
+        raise WorkspaceError(f"cannot fsync {description} directory") from exc
+
+
+def _baseline_registered(state: Path, target_id: str) -> bool:
+    """Return whether the target is known to have an accepted baseline."""
+    directory = _state_subdirectory(state, _BASELINE_DIR, create=False)
+    if directory is None:
+        return False
+    info = _optional_lstat(directory / f"{target_id}.json", "baseline record")
+    if info is None:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise WorkspaceError("baseline record is unsafe")
+    return True
+
+
+def _register_baseline(state: Path, target_id: str) -> None:
+    """Durably record that the target has an accepted baseline snapshot.
+
+    Snapshots are never deleted by the core, so a registered target without
+    its snapshot means the workspace lost state; checks then fail closed
+    instead of silently creating a new first baseline.
+    """
+    if _baseline_registered(state, target_id):
+        return
+    directory = cast("Path", _state_subdirectory(state, _BASELINE_DIR, create=True))
+    _write_state_json(
+        directory / f"{target_id}.json", {"target_id": target_id}, "baseline record"
+    )
+
+
+def _observed_baseline(state: Path, target_id: str) -> bool:
+    """Return whether the observation record bound a promoted baseline.
+
+    ``baseline_sha256`` is written only after it matched a promoted snapshot,
+    and ``pending_baseline_sha256`` just before a promotion replaces it, so
+    either proves a baseline may exist even in workspaces that predate the
+    registry. An unreadable auxiliary record proves nothing.
+    """
+    try:
+        record = _load_observation(state, target_id)
+    except WorkspaceError:
+        return False
+    return (
+        record["baseline_sha256"] is not None
+        or record["pending_baseline_sha256"] is not None
+    )
+
+
+def _require_baseline_integrity(state: Path, target_id: str, previous: Path) -> None:
+    """Adopt an existing snapshot or refuse a lost accepted baseline."""
+    if _read_snapshot(previous) is not None:
+        _register_baseline(state, target_id)
+    elif _baseline_registered(state, target_id) or _observed_baseline(state, target_id):
+        raise WorkspaceError(
+            "accepted baseline snapshot is missing; restore the workspace "
+            "instead of creating a new first baseline"
+        )
+
+
+def _run_manifest_path(state: Path, run_id: str, *, create: bool) -> Path | None:
+    directory = _state_subdirectory(state, _RUN_DIR, create=create)
+    return None if directory is None else directory / f"{run_id}.json"
+
+
+def _validate_run_outcome(value: object) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise WorkspaceError("run manifest is invalid")
+    outcome = cast("dict[str, object]", value)
+    action = outcome.get("action")
+    if (
+        not set(outcome) <= {"action", "reason", "handed_off_to"}
+        or action not in _OBSERVED_OUTCOMES | _UNOBSERVED_OUTCOMES
+        or not all(isinstance(item, str) for item in outcome.values())
+        or (
+            "handed_off_to" in outcome
+            and not _RUN_ID_RE.fullmatch(str(outcome["handed_off_to"]))
+        )
+    ):
+        raise WorkspaceError("run manifest is invalid")
+    return cast("dict[str, str]", outcome)
+
+
+def _read_run_manifest(state: Path, run_id: str) -> dict[str, Any] | None:
+    """Read the targets a run requested and their terminal outcomes."""
+    path = _run_manifest_path(state, run_id, create=False)
+    if path is None:
+        return None
+    info = _optional_lstat(path, "run manifest")
+    if info is None:
+        return None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or not 0 < info.st_size <= _MAX_RUN_MANIFEST_BYTES
+    ):
+        raise WorkspaceError("run manifest is unsafe")
+    try:
+        value = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise WorkspaceError("cannot read run manifest") from exc
+    if not isinstance(value, dict):
+        raise WorkspaceError("run manifest is invalid")
+    manifest = cast("dict[str, Any]", value)
+    targets = manifest.get("targets")
+    if (
+        set(manifest) != {"schema", "run_id", "targets"}
+        or manifest["schema"] not in {_RUN_SCHEMA, _LEGACY_RUN_SCHEMA}
+        or manifest["run_id"] != run_id
+        or not isinstance(targets, dict)
+    ):
+        raise WorkspaceError("run manifest is invalid")
+    for target_id, entry in cast("dict[str, object]", targets).items():
+        _validate_target_id(target_id)
+        if not isinstance(entry, dict) or set(cast("dict[str, object]", entry)) != {
+            "name",
+            "outcome",
+        }:
+            raise WorkspaceError("run manifest is invalid")
+        item = cast("dict[str, object]", entry)
+        if not isinstance(item["name"], str):
+            raise WorkspaceError("run manifest is invalid")
+        _validate_run_outcome(item["outcome"])
+    return manifest
+
+
+def _write_run_manifest(state: Path, manifest: Mapping[str, Any]) -> None:
+    path = cast("Path", _run_manifest_path(state, str(manifest["run_id"]), create=True))
+    _write_state_json(path, manifest, "run manifest")
+
+
+def _remove_run_manifest(state: Path, run_id: str) -> None:
+    path = cast("Path", _run_manifest_path(state, run_id, create=False))
+    try:
+        path.unlink()
+        _fsync_directory(path.parent)
+    except OSError as exc:
+        raise WorkspaceError("cannot remove run manifest") from exc
+
+
+def _open_run_ids(state: Path) -> list[str]:
+    directory = _state_subdirectory(state, _RUN_DIR, create=False)
+    if directory is None:
+        return []
+    run_ids: list[str] = []
+    for entry in sorted(directory.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") and entry.name.endswith(".tmp"):
+            continue
+        if not entry.name.endswith(".json"):
+            raise WorkspaceError("unexpected run directory entry")
+        run_id = _validate_run_id(entry.name[:-5])
+        _read_run_manifest(state, run_id)
+        run_ids.append(run_id)
+    return run_ids
+
+
+def _reconcile_open_runs(
+    state: Path, active_ids: set[str], rechecked_ids: set[str], run_id: str
+) -> None:
+    """Give earlier unfinished runs a terminal outcome for their open targets.
+
+    A target that this check observes again is ``superseded`` by the new run;
+    a target no longer active in the configuration is ``removed``.
+    """
+    for open_run_id in _open_run_ids(state):
+        manifest = cast("dict[str, Any]", _read_run_manifest(state, open_run_id))
+        changed = False
+        for target_id, entry in manifest["targets"].items():
+            outcome = entry["outcome"]
+            if outcome is not None:
+                if (
+                    target_id in rechecked_ids
+                    and outcome["action"] not in _HANDED_OFF_OUTCOMES
+                    and "handed_off_to" not in outcome
+                ):
+                    # Keep the recorded coverage, but a later ingest into this
+                    # run could compare stale content with a newer baseline.
+                    outcome["handed_off_to"] = run_id
+                    changed = True
+                continue
+            if target_id not in active_ids:
+                entry["outcome"] = {"action": "removed"}
+                changed = True
+            elif target_id in rechecked_ids:
+                entry["outcome"] = {
+                    "action": "superseded",
+                    "reason": f"requested again by run {run_id}",
+                }
+                changed = True
+        if changed:
+            _write_run_manifest(state, manifest)
+
+
+def _run_target_entry(
+    state: Path, run_id: str, target_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return an open run manifest and its entry for one requested target."""
+    manifest = _read_run_manifest(state, run_id)
+    if manifest is None:
+        raise WorkspaceError(
+            "run has no open manifest; use the run_id returned by check "
+            "(closed runs accept no further outcomes)"
+        )
+    entry = manifest["targets"].get(target_id)
+    if entry is None:
+        raise WorkspaceError("target was not requested by this run")
+    outcome = entry["outcome"]
+    if outcome is not None and outcome["action"] in _HANDED_OFF_OUTCOMES:
+        raise WorkspaceError(
+            f"target is {outcome['action']} in this run; use the newest run_id"
+        )
+    if outcome is not None and "handed_off_to" in outcome:
+        raise WorkspaceError(
+            f"target was requested again by run {outcome['handed_off_to']}; "
+            "use the newest run_id"
+        )
+    if outcome is not None and manifest["schema"] == _LEGACY_RUN_SCHEMA:
+        # A later run may have advanced this target's baseline without
+        # marking the entry, so a retry could compare stale content.
+        raise WorkspaceError(
+            "target already has an outcome in a run created by an earlier "
+            "version; run check again and use its run_id"
+        )
+    return manifest, entry
+
+
+def _record_run_outcome(
+    state: Path,
+    run_id: str,
+    target_id: str,
+    action: str,
+    *,
+    reason: str | None = None,
+) -> None:
+    """Record a target's terminal outcome; an observation is never downgraded."""
+    manifest, entry = _run_target_entry(state, run_id, target_id)
+    current = entry["outcome"]
+    if (
+        current is not None
+        and current["action"] in _OBSERVED_OUTCOMES
+        and action not in _OBSERVED_OUTCOMES
+    ):
+        return
+    outcome: dict[str, str] = {"action": action}
+    if reason:
+        outcome["reason"] = reason[:_MAX_OUTCOME_REASON_CHARS]
+    entry["outcome"] = outcome
+    _write_run_manifest(state, manifest)
+
+
+def record_failure(
+    workspace: str | Path, *, run_id: str, target_id: str, reason: str
+) -> dict[str, object]:
+    """Record that the agent could not observe a target requested by a run."""
+    run_id = _validate_run_id(run_id)
+    target_id = _validate_target_id(target_id)
+    if not reason.strip():
+        raise WorkspaceError("a failure reason is required")
+    state = _state_dir(_workspace(workspace))
+    _record_run_outcome(state, run_id, target_id, "error", reason=reason.strip())
+    manifest = cast("dict[str, Any]", _read_run_manifest(state, run_id))
+    return {
+        "action": "recorded",
+        "run_id": run_id,
+        "target_id": target_id,
+        "outcome": manifest["targets"][target_id]["outcome"],
+    }
+
+
+def _coverage_section(
+    not_observed: Sequence[Mapping[str, object]] | None, requested: int = 0
+) -> str:
+    """Render the run's coverage; ``None`` means it was never recorded."""
+    if not_observed is None:
+        body = [
+            _UNRECORDED_HEADING,
+            "",
+            (
+                "This run predates run tracking, so which targets it observed "
+                "is unknown; targets missing from this report may not have "
+                "been checked."
+            ),
+        ]
+        return "\n".join([_COVERAGE_START, *body, _COVERAGE_END])
+    if not not_observed:
+        body = [
+            "## Run coverage",
+            "",
+            f"All {requested} targets this run requested were observed.",
+        ]
+        return "\n".join([_COVERAGE_START, *body, _COVERAGE_END])
+    lines = [
+        _COVERAGE_START,
+        "## Targets not observed in this run",
+        "",
+        (
+            "These targets were requested but not observed; this report does "
+            "not cover them."
+        ),
+        "",
+    ]
+    for item in not_observed:
+        detail = str(item["action"]).replace("_", " ")
+        reason = " ".join(str(item.get("reason") or "").split())
+        if item["action"] == "superseded" and reason.startswith(_LEGACY_SUPERSEDED):
+            # Earlier versions claimed a later run observed the target before
+            # it had fetched anything; only the request is known.
+            reason = "requested again by run " + reason[len(_LEGACY_SUPERSEDED) :]
+        if reason:
+            detail += f": {reason}"
+        lines.append(f"- {' '.join(str(item['name']).split())} ({detail})")
+    lines.append(_COVERAGE_END)
+    return "\n".join(lines)
+
+
+def _managed_coverage(report: bytes) -> str:
+    """Return the body of the managed coverage section a report contains."""
+    text = report.decode("utf-8")
+    start = text.index(_COVERAGE_START)
+    end = text.find(_COVERAGE_END, start)
+    if end < 0:
+        raise WorkspaceError("report contains invalid coverage section")
+    return text[start + len(_COVERAGE_START) : end].strip("\n")
+
+
+def _write_coverage(root: Path, run_id: str, section: str) -> str | None:
+    """Merge the coverage section into an existing run report, idempotently."""
+    destination = _report_path(_report_dir(root), run_id)
+    existing = _read_optional_report(destination)
+    if existing is None:
+        return None
+    current = existing.decode("utf-8")
+    start = current.find(_COVERAGE_START)
+    if start >= 0:
+        end = current.find(_COVERAGE_END, start)
+        if end < 0:
+            raise WorkspaceError("report contains invalid coverage section")
+        current = current[:start].rstrip() + current[end + len(_COVERAGE_END) :]
+    rendered = f"{current.rstrip()}\n\n{section}\n".encode()
+    if rendered != existing:
+        _store_report(destination, rendered)
+    return str(destination)
+
+
+def _store_report(destination: Path, data: bytes) -> None:
+    """Atomically replace a run report and verify its durable bytes.
+
+    A report the core could not read back is never stored, so the canonical
+    file always stays readable.
+    """
+    if len(data) > _MAX_REPORT_BYTES:
+        raise WorkspaceError("report size is invalid")
+    temporary = _write_temporary_file(destination, data, "report")
+    try:
+        temporary.replace(destination)
+    except OSError as exc:
+        raise WorkspaceError("cannot write report") from exc
+    finally:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+    try:
+        _fsync_directory(destination.parent)
+    except OSError as exc:
+        raise WorkspaceError("cannot fsync report directory") from exc
+    if _read_text_bytes(destination, "report", _MAX_REPORT_BYTES) != data:
+        raise WorkspaceError("report read-back mismatch")
+
+
+def close_run(workspace: str | Path, *, run_id: str) -> dict[str, object]:
+    """Close a run once every requested target has a terminal outcome.
+
+    A run is publishable only after this returns ``run_closed``. Targets that
+    were requested but not observed are listed in the run report, so a
+    report from an interrupted run never reads as complete coverage.
+    """
+    run_id = _validate_run_id(run_id)
+    root = _workspace(workspace)
+    state = _state_dir(root)
+    # Pending inspection completes interrupted writes, such as a discard that
+    # records its outcome, so the manifest is read only after it.
+    listing = _collect_pending_reviews(root, None)
+    manifest = _read_run_manifest(state, run_id)
+    targets: dict[str, Any] = {} if manifest is None else manifest["targets"]
+    pending = sorted(
+        str(review["target_id"])
+        for review in cast("list[dict[str, object]]", listing["reviews"])
+        if review.get("run_id") == run_id
+    )
+    missing = sorted(tid for tid, entry in targets.items() if entry["outcome"] is None)
+    blocked = len(cast("list[object]", listing.get("blocked", [])))
+    if missing or pending or blocked:
+        return {
+            "action": "run_incomplete",
+            "run_id": run_id,
+            "missing": missing,
+            "pending": pending,
+            "blocked": blocked,
+        }
+    not_observed = [
+        {
+            "target_id": tid,
+            "name": entry["name"],
+            **{
+                key: value
+                for key, value in entry["outcome"].items()
+                if key != "handed_off_to"
+            },
+        }
+        for tid, entry in sorted(targets.items())
+        if entry["outcome"]["action"] in _UNOBSERVED_OUTCOMES
+    ]
+    existing = _read_optional_report(_report_path(_report_dir(root), run_id))
+    coverage = "recorded"
+    if manifest is not None:
+        section = _coverage_section(not_observed, len(targets))
+    elif existing is not None and _COVERAGE_START.encode() not in existing:
+        # No manifest and no coverage: a run from before run tracking. Say so
+        # instead of presenting the report as complete coverage.
+        section = _coverage_section(None)
+        coverage = "unrecorded"
+    else:
+        section = None
+        if existing is None:
+            coverage = "none"
+        elif _managed_coverage(existing).startswith(_UNRECORDED_HEADING + "\n"):
+            # Only the managed section is authoritative: a material section
+            # may quote the same heading from a monitored page.
+            coverage = "unrecorded"
+    report_path = (
+        _write_coverage(root, run_id, section)
+        if section is not None
+        else None
+        if existing is None
+        else str(_report_dir(root) / f"{run_id}.md")
+    )
+    if manifest is not None:
+        # Closing removes the manifest: the report already carries its
+        # coverage, ingest rejects a run without one, and retained manifests
+        # would grow the workspace without bound.
+        _remove_run_manifest(state, run_id)
+    return {
+        "action": "run_closed",
+        "run_id": run_id,
+        "coverage": coverage,
+        "not_observed": not_observed,
+        "report_path": report_path,
+    }
+
+
 def _fsync_snapshot_directory(path: Path) -> None:
     try:
         _fsync_directory(path)
@@ -824,6 +1361,7 @@ def _promote_snapshot(
     current_sha256 = None if current is None else hashlib.sha256(current).hexdigest()
     if current_sha256 == candidate_digest:
         _fsync_snapshot_directory(snapshots_dir)
+        _register_baseline(state, target_id)
         return {
             "action": "snapshot_promoted",
             "applied": True,
@@ -872,6 +1410,7 @@ def _promote_snapshot(
     durable_sha256 = None if durable is None else hashlib.sha256(durable).hexdigest()
     if durable_sha256 != candidate_digest:
         raise WorkspaceError("snapshot read-back mismatch")
+    _register_baseline(state, target_id)
     return {
         "action": "snapshot_promoted",
         "applied": True,
@@ -880,41 +1419,221 @@ def _promote_snapshot(
     }
 
 
-def _write_report(workspace: Path, run_id: str, target_id: str, report: str) -> Path:
-    """Atomically merge one target section into its run-level report."""
+def _outstanding_sections(
+    workspace: Path, run_id: str, target_id: str
+) -> list[tuple[str, str | None, str | None]]:
+    """Return other targets' accepted, unwritten reports for a run.
+
+    Each is ``(target_id, report, replaces)``; an archive whose receipt is
+    durable has already written its section. A non-material decision is
+    listed only when it retracts a section (``report`` is ``None``).
+    """
+    outstanding: list[tuple[str, str | None, str | None]] = []
+    if (
+        _optional_lstat(workspace / _INTERNAL_DIR / _STATE_DIR, "workspace state")
+        is None
+    ):
+        return outstanding
+    state = _state_dir(workspace)
+    for other in _pending_target_ids(state):
+        if other == target_id:
+            continue
+        record = _read_recovery_record(state, other)
+        if record is None or record["kind"] not in {"decided", "archive"}:
+            continue
+        report = cast("str | None", record["report"])
+        if record["run_id"] != run_id or (
+            record["kind"] == "archive"
+            and _read_receipt(workspace, str(record["ingestion_id"])) is not None
+        ):
+            continue
+        try:
+            replaces = _record_replaces(workspace, state, record)
+        except _UnresolvedSectionError:
+            # Either choice may still be made; keeping the section needs more.
+            replaces = None
+        if report is not None or replaces is not None:
+            outstanding.append((other, report, replaces))
+    return outstanding
+
+
+def _without_section(report: bytes, target_id: str) -> bytes:
+    """Return a run report's bytes with one target's managed section removed."""
+    text = report.decode("utf-8")
+    start = text.find(f"<!-- wsum:target {target_id}:start -->")
+    if start < 0:
+        return report
+    end_marker = f"<!-- wsum:target {target_id}:end -->"
+    end = text.find(end_marker, start)
+    if end < 0:
+        raise WorkspaceError("report contains invalid managed section")
+    return (text[:start].rstrip() + text[end + len(end_marker) :]).encode("utf-8")
+
+
+def _shrunk_report(
+    run_id: str,
+    existing: bytes | None,
+    outstanding: Sequence[tuple[str, str | None, str | None]],
+) -> tuple[bytes | None, list[tuple[str, str]], list[str]]:
+    """Return the run report once the accepted decisions shrinking it are written.
+
+    Also returns each outstanding material section as it will be merged, and
+    the targets whose decisions shrink the report: a smaller replacement of a
+    section, or a non-material retraction of one.
+    """
+    shrunk = existing
+    merged: list[tuple[str, str]] = []
+    shrinking: list[str] = []
+    for other, other_report, other_replaces in outstanding:
+        current = None if existing is None else _section_in(existing, other)
+        if other_report is None:
+            if current is not None and other_replaces == _text_sha256(current):
+                shrunk = _without_section(cast("bytes", shrunk), other)
+                shrinking.append(other)
+            continue
+        section = _merged_section(current, other_report, other_replaces)
+        merged.append((other, section))
+        if current is None or len(section.encode("utf-8")) >= len(
+            current.encode("utf-8")
+        ):
+            continue
+        try:
+            rendered = _render_run_report(run_id, other, section, shrunk)
+        except _UnrenderableReportError:
+            continue
+        shrunk = rendered.encode("utf-8")
+        shrinking.append(other)
+    return shrunk, merged, shrinking
+
+
+def _rendered_report(
+    workspace: Path,
+    run_id: str,
+    target_id: str,
+    report: str,
+    replaces: str | None = None,
+) -> tuple[Path, bytes]:
+    """Return the run report with one accepted report merged, ready to store.
+
+    The target's section becomes :func:`_merged_section`. Raises
+    :class:`_UnrenderableReportError` when the content keeps it from being
+    stored (a reserved marker, or a run report over the size limit), so a
+    decision can be checked before it is accepted. The size limit includes
+    the other accepted decisions of the run not yet written, so accepting
+    one never leaves another unwritable, and leaves room for the coverage
+    section closing the run adds. Those are counted as they will be once
+    every one is written, after the replacements and retractions that free
+    room: their recovery writes those first (see
+    :func:`_withdraw_if_unrenderable`). One that can never be written, even
+    alone on that report, is withdrawn when recovered, so nothing is
+    reserved for it. A report that fits only once those are written raises
+    :class:`_DeferredReportError`: it cannot be written now. Storing a
+    report that is already written needs no room.
+    """
     workspace = _workspace(workspace)
     run_id = _validate_run_id(run_id)
     target_id = _validate_target_id(target_id)
     report_data = report.encode("utf-8")
     if not report_data or len(report_data) > _MAX_SNAPSHOT_BYTES:
-        raise WorkspaceError("report size is invalid")
-
-    reports_dir = _report_dir(workspace)
-    destination = _report_path(reports_dir, run_id)
+        raise _UnrenderableReportError("report size is invalid")
+    destination = _report_path(_report_dir(workspace), run_id)
     existing = _read_optional_report(destination)
-    report_data = _render_run_report(run_id, target_id, report, existing).encode(
+    section = _merged_section(
+        None if existing is None else _section_in(existing, target_id),
+        report,
+        replaces,
+    )
+    report_data = _render_run_report(run_id, target_id, section, existing).encode(
         "utf-8"
     )
+    if report_data == existing:
+        return destination, report_data
+    shrunk, merged, _ = _shrunk_report(
+        run_id, existing, _outstanding_sections(workspace, run_id, target_id)
+    )
+    final = _render_run_report(run_id, target_id, section, shrunk).encode("utf-8")
+    for other, other_section in merged:
+        try:
+            alone = _render_run_report(run_id, other, other_section, shrunk)
+            grown = _render_run_report(run_id, other, other_section, final)
+        except _UnrenderableReportError:
+            continue
+        if len(alone.encode("utf-8")) <= _MAX_SNAPSHOT_BYTES:
+            final = grown.encode("utf-8")
+    if len(final) > _MAX_SNAPSHOT_BYTES:
+        raise _UnrenderableReportError("report size is invalid")
     if len(report_data) > _MAX_SNAPSHOT_BYTES:
-        raise WorkspaceError("report size is invalid")
+        raise _DeferredReportError(
+            "report size is invalid until the run's other accepted decisions "
+            "that free room are written; settle those (see pending), then "
+            "repeat the decision"
+        )
+    return destination, report_data
 
-    temporary = _write_temporary_file(destination, report_data, "report")
+
+_SHRINKS_IN_PROGRESS: ContextVar[frozenset[str]] = ContextVar(
+    "_SHRINKS_IN_PROGRESS", default=frozenset()
+)
+
+
+def _write_shrinking_decisions(workspace: Path, run_id: str, target_id: str) -> None:
+    """Complete the run's other accepted decisions that free report room.
+
+    A decision accepted earlier may fit only after those are written, so they
+    are recovered first instead of the decision being withdrawn. Targets
+    already doing this are skipped, so recoveries never recurse endlessly.
+    One that cannot complete now leaves the waiting decision accepted.
+    """
+    state = _state_dir(workspace)
+    existing = _read_optional_report(_report_path(_report_dir(workspace), run_id))
+    _, _, shrinking = _shrunk_report(
+        run_id, existing, _outstanding_sections(workspace, run_id, target_id)
+    )
+    active = _SHRINKS_IN_PROGRESS.get()
+    token = _SHRINKS_IN_PROGRESS.set(active | {target_id, *shrinking})
     try:
-        temporary.replace(destination)
-    except OSError as exc:
-        raise WorkspaceError("cannot write report") from exc
+        for other in shrinking:
+            if other not in active:
+                # A failure is reported by that target's own recovery; this
+                # decision then waits (see :class:`_DeferredReportError`).
+                with suppress(WorkspaceError):
+                    _recover_pending(state, other)
     finally:
-        with suppress(OSError):
-            temporary.unlink(missing_ok=True)
+        _SHRINKS_IN_PROGRESS.reset(token)
 
-    try:
-        _fsync_directory(reports_dir)
-    except OSError as exc:
-        raise WorkspaceError("cannot fsync report directory") from exc
-    durable = _read_text_bytes(destination, "report")
-    if durable != report_data:
-        raise WorkspaceError("report read-back mismatch")
+
+def _write_report(
+    workspace: Path,
+    run_id: str,
+    target_id: str,
+    report: str,
+    replaces: str | None = None,
+) -> Path:
+    """Atomically merge one accepted report into its run-level report."""
+    destination, report_data = _rendered_report(
+        workspace, run_id, target_id, report, replaces
+    )
+    _store_report(destination, report_data)
     return destination
+
+
+def _remove_report_section(root: Path, run_id: str, target_id: str) -> None:
+    """Remove a target's managed section, if present, from an existing run report."""
+    destination = _report_path(_report_dir(root), run_id)
+    data = _read_text_bytes(destination, "report", _MAX_REPORT_BYTES)
+    remaining = _without_section(data, target_id)
+    if remaining is data:
+        return
+    if b"<!-- wsum:target " in remaining:
+        _store_report(destination, remaining)
+        return
+    # Without any section the run reported no material change, and such a
+    # run has no report: a header alone must never be delivered.
+    try:
+        destination.unlink()
+        _fsync_directory(destination.parent)
+    except OSError as exc:
+        raise WorkspaceError("cannot remove report") from exc
 
 
 def _monitor_target_from_source(
@@ -925,7 +1644,6 @@ def _monitor_target_from_source(
     *,
     link_depth: int = _DEFAULT_LINK_DEPTH,
     max_links: int = _MAX_LINKS,
-    link_evidence_incomplete: bool = False,
     agent_documents: Mapping[str, Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     """Run one target through the normal transaction flow from any safe source."""
@@ -935,6 +1653,7 @@ def _monitor_target_from_source(
         state / "snapshots", "snapshot directory", sync_parent=True
     )
     previous = snapshots / f"{target_id}.txt"
+    _require_baseline_integrity(state, target_id, previous)
     candidate_data: bytes | None = None
     with tempfile.TemporaryDirectory(prefix=".monitor-", dir=state) as staging:
         candidate = Path(staging) / "candidate.txt"
@@ -951,31 +1670,23 @@ def _monitor_target_from_source(
             or bool(getattr(link_collection, "omitted_hashes", ()))
             or bool(getattr(link_collection, "overflow_count", 0))
         )
-        if (
-            link_depth > 0
-            and result.get("status") == "changed"
-            and (has_links or link_evidence_incomplete)
-        ):
-            link_review: dict[str, object] = (
-                _follow_added_links(
-                    result,
-                    _read_snapshot(previous) or b"",
-                    source_url=str(target["url"]),
-                    link_depth=link_depth,
-                    max_links=max_links,
-                    agent_documents=agent_documents,
-                )
-                if has_links
-                else {"documents": [], "omitted": 0, "incomplete": False}
+        if link_depth > 0 and result.get("status") == "changed" and has_links:
+            link_review = _follow_added_links(
+                result,
+                _read_snapshot(previous) or b"",
+                source_url=str(target["url"]),
+                link_depth=link_depth,
+                max_links=max_links,
+                agent_documents=agent_documents,
             )
             missing = link_review.pop("missing", None)
             if missing:
                 # Nothing is recorded until the agent supplies every needed URL.
                 return {"action": "agent_links_required", "urls": missing}
-            if link_evidence_incomplete:
-                link_review["incomplete"] = True
             result["link_review"] = link_review
-        if result.get("status") in {"baseline", "changed"}:
+        if result.get("status") in {"baseline", "changed"} or result.get(
+            "baseline_upgrade"
+        ):
             candidate_data = _read_text_bytes(candidate, "candidate")
     return _handle_monitor_result(
         state, target, result, run_id, candidate_data=candidate_data
@@ -1088,6 +1799,7 @@ def _follow_added_links(  # ruff: ignore[too-many-locals, too-many-statements]
                 "source_url": document.source_url,
                 "text": bounded,
                 "truncated": truncated,
+                "fidelity": "verbatim",
             })
             review_bytes -= len(bounded.encode("utf-8"))
             incomplete = incomplete or truncated
@@ -1128,8 +1840,9 @@ def _follow_added_links(  # ruff: ignore[too-many-locals, too-many-statements]
 def _read_agent_linked_documents(path: Path) -> dict[str, dict[str, object]]:
     """Read the host agent's manifest of linked documents it fetched.
 
-    The manifest is a JSON array of ``{"url", "input", "content_type"}``
-    objects (optionally with ``source_url`` and a ``links`` JSON-array path)
+    The manifest is a JSON array of ``{"url", "input", "content_type",
+    "fidelity"}`` objects (optionally with ``source_url`` and a ``links``
+    JSON-array path)
     or ``{"url", "error"}`` objects for URLs the agent could not fetch.
     """
     try:
@@ -1150,12 +1863,16 @@ def _read_agent_linked_documents(path: Path) -> dict[str, dict[str, object]]:
             raise WorkspaceError("--linked-documents entry is invalid")
         entry = cast("dict[str, object]", raw)
         keys = set(entry)
-        if not (
-            keys == {"url", "error"}
-            or {"url", "input", "content_type"}
-            <= keys
-            <= {"url", "input", "content_type", "source_url", "links"}
-        ) or not all(isinstance(item, str) for item in entry.values()):
+        if (
+            not (
+                keys == {"url", "error"}
+                or {"url", "input", "content_type", "fidelity"}
+                <= keys
+                <= {"url", "input", "content_type", "fidelity", "source_url", "links"}
+            )
+            or not all(isinstance(item, str) for item in entry.values())
+            or entry.get("fidelity", "verbatim") not in _FETCH_FIDELITIES
+        ):
             raise WorkspaceError("--linked-documents entry is invalid")
         url = _validate_url(str(entry["url"]))
         if url in documents:
@@ -1174,6 +1891,10 @@ def _agent_linked_document(
     """Read one agent-fetched linked document and its optional link list."""
     if "error" in supplied:
         message = f"agent fetch failed: {supplied['error']}"[:_MAX_AGENT_ERROR_CHARS]
+        raise monitor.MonitorError(message)
+    if supplied["fidelity"] != "verbatim":
+        # A summarized child is not source text and must never be quotable.
+        message = "agent fetch was partial (summarized or truncated)"
         raise monitor.MonitorError(message)
     try:
         source_url = _validate_url(str(supplied.get("source_url", url)))
@@ -1230,9 +1951,16 @@ def _validate_link_review(value: object) -> dict[str, object]:
         if not isinstance(entry, dict):
             raise WorkspaceError("pending link review is invalid")
         item = cast("dict[str, object]", entry)
-        if set(item) not in (
-            {"url", "error"},
-            {"url", "source_url", "text", "truncated"},
+        # Entries without ``fidelity`` predate the child fidelity contract;
+        # they stay readable but their text is never admissible evidence.
+        if (
+            set(item)
+            not in (
+                {"url", "error"},
+                {"url", "source_url", "text", "truncated"},
+                {"url", "source_url", "text", "truncated", "fidelity"},
+            )
+            or item.get("fidelity", "verbatim") != "verbatim"
         ):
             raise WorkspaceError("pending link review is invalid")
         for field in set(item) - {"truncated"}:
@@ -1338,6 +2066,30 @@ def _decode_recovery_backup(value: object) -> bytes | None:
     return data
 
 
+def _validate_decision_record(record: Mapping[str, object]) -> None:
+    revision = record.get("revision")
+    report = record.get("report")
+    run_id = record.get("run_id")
+    valid_ids = (
+        isinstance(revision, str)
+        and _REVISION_RE.fullmatch(revision) is not None
+        and isinstance(run_id, str)
+        and _RUN_ID_RE.fullmatch(run_id) is not None
+    )
+    if (
+        set(record) - {"replaces"}
+        != {"kind", "report", "revision", "run_id", "target_id", "version"}
+        or not valid_ids
+        or not (report is None or (isinstance(report, str) and report))
+    ):
+        raise WorkspaceError("pending recovery record is invalid")
+    replaces = record.get("replaces")
+    if replaces is not None and (
+        not isinstance(replaces, str) or not _SHA256_RE.fullmatch(replaces)
+    ):
+        raise WorkspaceError("pending recovery record is invalid")
+
+
 def _validate_recovery_record(value: object, target_id: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise WorkspaceError("pending recovery record is invalid")
@@ -1377,8 +2129,11 @@ def _validate_recovery_record(value: object, target_id: str) -> dict[str, object
             cast("str", record.get("revision"))
         ):
             raise WorkspaceError("pending recovery record is invalid")
+    elif kind == "decided":
+        _validate_decision_record(record)
     elif kind == "cleanup":
-        if set(record) != {
+        purpose = record.get("purpose")
+        if set(record) - {"section"} != {
             "kind",
             "material",
             "purpose",
@@ -1387,14 +2142,13 @@ def _validate_recovery_record(value: object, target_id: str) -> dict[str, object
             "run_id",
             "target_id",
             "version",
-        }:
+        } or ("section" in record and purpose != "discard"):
             raise WorkspaceError("pending recovery record is invalid")
-        purpose = record.get("purpose")
         if purpose == "discard":
             if any(
                 record.get(field) is not None
                 for field in ("material", "report_sha256", "revision", "run_id")
-            ):
+            ) or record.get("section") not in {None, "keep", "retract"}:
                 raise WorkspaceError("pending recovery record is invalid")
         elif purpose == "finalize":
             revision = record.get("revision")
@@ -1738,6 +2492,8 @@ def _finalize_cleanup_record(
 
 def _complete_cleanup_record(state: Path, record: Mapping[str, object]) -> None:
     target_id = _validate_target_id(record.get("target_id"))
+    if record.get("purpose") == "discard":
+        _settle_discarded_review(state, target_id, record.get("section"))
     _remove_pending(state, target_id)
     _retire_recovery_record(state, target_id, ignore_errors=True)
 
@@ -1835,7 +2591,8 @@ def _recover_pending(
     if record is not None and record["kind"] == "archive":
         # An archive obligation completes (or stays blocked) before any other
         # recovery, discard, or replacement may touch the pending evidence.
-        _complete_archive(state.parent.parent, state, record)
+        with suppress(_WithdrawnDecisionError):
+            _complete_archive(state.parent.parent, state, record)
         return None
     commit = _read_commit_record(state, target_id)
     if commit is not None:
@@ -1869,6 +2626,12 @@ def _recover_pending(
     if kind == "replace":
         _restore_pending_replacement(state, record)
         _retire_recovery_record(state, target_id)
+        return None
+    if kind == "decided":
+        # An accepted decision is never dropped: discard, replacement, and
+        # reads complete it exactly as the interrupted finalize would have.
+        with suppress(_WithdrawnDecisionError):
+            _complete_decision(state.parent.parent, state, record)
         return None
     _complete_cleanup_record(state, record)
     return record
@@ -1940,9 +2703,413 @@ def _write_pending_transaction(
     _retire_commit_record(state, target_id, ignore_errors=True)
 
 
-def _discard_pending(state: Path, target_id: str) -> None:
+def _decision_record(
+    target_id: str,
+    revision: str,
+    report: str | None,
+    run_id: str,
+    replaces: str | None = None,
+) -> dict[str, object]:
+    """Return the durable record of an accepted, not yet completed decision.
+
+    ``replaces`` is the digest of a stale section the decision supersedes.
+    """
+    return {
+        "kind": "decided",
+        "replaces": replaces,
+        "report": report,
+        "revision": revision,
+        "run_id": _validate_run_id(run_id),
+        "target_id": _validate_target_id(target_id),
+        "version": _RECOVERY_RECORD_VERSION,
+    }
+
+
+def _inferred_bound(diff: str) -> str | None:
+    """Return which default output bound may have cut a diff, from its size.
+
+    Reviews always list changes with the monitor's default bounds. A byte cut
+    leaves the listing within a UTF-8 character of the byte bound; otherwise
+    a listing at the line bound was cut there, with every line whole.
+    """
+    if len(diff.encode("utf-8")) >= monitor._DEFAULT_MAX_DIFF_BYTES - 3:  # pyright: ignore[reportPrivateUsage]
+        return "bytes"
+    if len(diff.splitlines()) >= monitor._DEFAULT_MAX_DIFF_LINES:  # pyright: ignore[reportPrivateUsage]
+        return "lines"
+    return None
+
+
+def _restore_frozen_diff(state: Path, intent: Mapping[str, object]) -> None:
+    """Give a review back the changed lines its archive intent froze, durably.
+
+    An intent's diff differs from the review's only when the review kept an
+    omission notice and the lines were listed from the old baseline with the
+    default bounds, so whether those cut the listing shows in its size. A
+    review already showing the frozen diff may come from a restore whose
+    directory sync failed, so that sync is repeated before anything relies on
+    the restored copy.
+    """
+    target_id = _validate_target_id(intent.get("target_id"))
+    paths = _existing_pending_paths(state, target_id)
+    if paths is None or _optional_lstat(paths[0], "pending decision") is None:
+        return
+    pending = _read_pending(state, target_id)
+    diff = str(intent["diff"])
+    if pending["revision"] != intent["revision"]:
+        return
+    if pending["diff"] != diff:
+        _write_pending_file(
+            paths[0], {**pending, "diff": diff, "diff_bound": _inferred_bound(diff)}
+        )
+        return
+    try:
+        _fsync_directory(paths[0].parent)
+    except OSError as exc:
+        raise WorkspaceError("cannot fsync pending directory") from exc
+
+
+def _withdraw_if_unrenderable(
+    root: Path, state: Path, record: Mapping[str, object]
+) -> None:
+    """Withdraw an accepted decision whose report its content keeps unwritable.
+
+    Earlier versions accepted (or froze for archival) decisions before
+    rendering them. One that can never be written is withdrawn, so its review
+    stays pending for a corrected decision instead of blocking every read. Only
+    the report's own content justifies that: a failure to read or sync the run
+    report is transient, and the decision then stays accepted. A report that
+    fits once the run's other accepted decisions free room is written after
+    them, never withdrawn.
+
+    The review keeps how the decision settled an existing section (kept, or
+    replaced as this review's draft), so a corrected decision or a discard
+    never mistakes that section for this review's committed report.
+    """
+    target_id = _validate_target_id(record.get("target_id"))
+    report = record["report"]
+    if not isinstance(report, str):
+        return
+    run_id = str(record["run_id"])
+    replaces = _record_replaces(root, state, record)
+    try:
+        try:
+            _rendered_report(root, run_id, target_id, report, replaces)
+        except _DeferredReportError:
+            _write_shrinking_decisions(root, run_id, target_id)
+            _rendered_report(root, run_id, target_id, report, replaces)
+    except _UnrenderableReportError as exc:
+        section = _report_section(root, run_id, target_id)
+        if section is not None:
+            _record_section_choice(
+                state,
+                target_id,
+                "retract" if replaces == _text_sha256(section) else "keep",
+            )
+        if record.get("kind") == "archive":
+            # The frozen diff may hold the only changed lines left once the
+            # baseline advanced; the review keeps them. Its staged bundle has
+            # no receipt, so it was never accepted; a corrected archive of the
+            # same revision stages its own.
+            _restore_frozen_diff(state, record)
+            _remove_staged_evidence(root, str(record["ingestion_id"]))
+        _retire_recovery_record(state, target_id)
+        raise _WithdrawnDecisionError(
+            f"the accepted decision was withdrawn: {exc}; submit a corrected decision"
+        ) from exc
+
+
+# How far before a run's start second a promotion stamp may still be in it.
+_PROMOTION_STAMP_SLACK_SECONDS = 1
+
+_UNRESOLVED_SECTION = (
+    "this run's report has a section for this target that an earlier version "
+    "wrote without recording whose it is: it is either this review's "
+    "unaccepted report or an earlier revision's accepted one. Read it in the "
+    "run report, then discard this review with section 'keep' (an earlier "
+    "revision's report) or 'retract' (this review's), and run check again"
+)
+
+
+def _section_owner(state: Path, pending: Mapping[str, object]) -> str:
+    """Return whose a review's existing run section is, if it has one.
+
+    Decisions are recorded before any section is written, but earlier versions
+    wrote the section first, so a section can lack a decision. It is the
+    review's own committed report (``"review"``) when this review's baseline
+    already advanced. While the baseline is still the one the review
+    replaces, it is this review's unbacked section (``"stale"``) if that
+    baseline was promoted clearly before the run started: promotion stamps are
+    never earlier than the start of the run promoting them, less the stamps'
+    granularity and clock lag. A baseline promoted in or just before the run
+    is ``"unresolved"``: before a run refused a later
+    changed revision of a target it had reported, the section may also be an
+    earlier revision's accepted report, and nothing recorded tells them apart.
+    """
+    target_id = str(pending["target_id"])
+    path = state / "snapshots" / f"{target_id}.txt"
+    snapshot = _read_snapshot(path)
+    digest = None if snapshot is None else hashlib.sha256(snapshot).hexdigest()
+    if digest == pending["candidate_sha256"]:
+        return "review"
+    if snapshot is None or digest != pending["expected_sha256"]:
+        # A baseline a concurrent writer moved shows no ownership either way.
+        return "stale"
+    started = datetime.strptime(
+        str(pending["run_id"])[:15] + "+0000", "%Y%m%dT%H%M%S%z"
+    )
+    # The snapshot was just read, so it exists (or the stat fails closed).
+    promoted = cast("os.stat_result", _optional_lstat(path, "snapshot"))
+    # File stamps may be truncated to whole seconds or lag the clock the run
+    # ID was taken from, so an in-run promotion can carry a stamp at or just
+    # before the run's start second; any stamp that close stays unresolved.
+    cutoff = (int(started.timestamp()) - _PROMOTION_STAMP_SLACK_SECONDS) * 10**9
+    if promoted.st_mtime_ns >= cutoff:
+        return "unresolved"
+    return "stale"
+
+
+def _settled_choice(pending: Mapping[str, object], section: str | None) -> str | None:
+    """Return the keep/retract choice recorded for exactly this run section."""
+    settled = pending.get("settled_section")
+    if section is None or not isinstance(settled, dict):
+        return None
+    settled = cast("dict[str, str]", settled)
+    return settled["choice"] if settled["sha256"] == _text_sha256(section) else None
+
+
+def _record_section_choice(state: Path, target_id: str, choice: str) -> None:
+    """Durably record a person's keep/retract choice for the review's section.
+
+    It binds the section as it is now, so it outlives a withdrawn decision:
+    the corrected decision, or a discard, then honors it instead of reading
+    the section as this review's committed report.
+    """
+    paths = _existing_pending_paths(state, target_id)
+    if paths is None or _optional_lstat(paths[0], "pending decision") is None:
+        return
+    pending = _read_pending(state, target_id)
+    section = _report_section(state.parent.parent, str(pending["run_id"]), target_id)
+    if section is None or _settled_choice(pending, section) == choice:
+        return
+    settled = {"choice": choice, "sha256": _text_sha256(section)}
+    _write_pending_file(paths[0], {**pending, "settled_section": settled})
+
+
+def _retract_settled_section(state: Path, target_id: str) -> None:
+    """Remove the review's section if a person chose to retract it."""
+    pending = _read_pending(state, target_id)
+    run_id = str(pending["run_id"])
+    root = state.parent.parent
+    if _settled_choice(pending, _report_section(root, run_id, target_id)) == (
+        "retract"
+    ):
+        _remove_report_section(root, run_id, target_id)
+
+
+def _is_unresolved(
+    state: Path, pending: Mapping[str, object], section: str | None
+) -> bool:
+    """Return whether only a person can tell whose this run section is."""
+    return (
+        section is not None
+        and _settled_choice(pending, section) is None
+        and _section_owner(state, pending) == "unresolved"
+    )
+
+
+def _require_resolved_section(state: Path, target_id: str) -> None:
+    """Refuse to settle a review whose section's owner only a person can tell."""
+    paths = _existing_pending_paths(state, target_id)
+    if paths is None or _optional_lstat(paths[0], "pending decision") is None:
+        return
+    pending = _read_pending(state, target_id)
+    root = state.parent.parent
+    if _is_unresolved(
+        state, pending, _report_section(root, str(pending["run_id"]), target_id)
+    ):
+        raise _UnresolvedSectionError(_UNRESOLVED_SECTION)
+
+
+_UNRESOLVED_DECISION_SECTION = (
+    "this run's report has a section for this target that an earlier version "
+    "wrote without recording whose it is: it is either an unaccepted draft of "
+    "this review or an earlier revision's accepted report, and this review's "
+    "accepted decision cannot complete until that is settled. Read it in the "
+    "run report, then discard this review with section 'keep' (an earlier "
+    "revision's report) or 'retract' (this review's draft); the accepted "
+    "decision then completes"
+)
+
+
+def _record_replaces(
+    root: Path,
+    state: Path,
+    record: Mapping[str, object],
+    section_choice: str | None = None,
+) -> str | None:
+    """Return the digest of the stale section an accepted decision replaces.
+
+    Current records carry it. A record from an earlier version was accepted
+    before its owner check was recorded: a section already showing its report
+    needs none, and a section shown to be stale is replaced. Any other
+    section may be this review's unaccepted draft or an earlier revision's
+    accepted report; once the baseline advanced, even a non-material
+    decision cannot tell them apart. Only ``section_choice`` (``"keep"`` or
+    ``"retract"``, given now or recorded on the review for this section)
+    settles that; without it this raises :class:`_UnresolvedSectionError`.
+    """
+    if "replaces" in record:
+        return cast("str | None", record["replaces"])
+    target_id = _validate_target_id(record.get("target_id"))
+    section = _report_section(root, str(record["run_id"]), target_id)
+    if section is None:
+        return None
+    report = record["report"]
+    if isinstance(report, str) and _merged_section(section, report, None) == section:
+        return None
+    pending = _read_pending(state, target_id)
+    section_choice = section_choice or _settled_choice(pending, section)
+    if _section_owner(state, pending) == "stale" or section_choice == "retract":
+        return _text_sha256(section)
+    if section_choice == "keep":
+        return None
+    raise _UnresolvedSectionError(_UNRESOLVED_DECISION_SECTION)
+
+
+def _merged_section(existing: str | None, report: str, replaces: str | None) -> str:
+    """Return a target's run section once an accepted report is in it.
+
+    A section already showing the report is kept; a stale one the decision
+    replaces gives way. Any other section reports an earlier revision, so the
+    report follows it and neither is lost.
+    """
+    text = report.strip()
+    if existing is None or (
+        replaces is not None and _text_sha256(existing) == replaces
+    ):
+        return text
+    if existing == text or existing.endswith("\n\n" + text):
+        return existing
+    return f"{existing}\n\n{text}"
+
+
+def _complete_decision(
+    root: Path, state: Path, record: Mapping[str, object]
+) -> dict[str, object] | None:
+    """Promote an accepted decision, then expose (or retract) its section.
+
+    The decision is durable before anything is exposed, so the section never
+    outlives it. Returns the finalize cleanup record, or ``None`` when the
+    baseline moved: the decision is then withdrawn before any exposure.
+    """
+    target_id = _validate_target_id(record.get("target_id"))
+    pending = _read_pending(state, target_id)
+    if pending["revision"] != record["revision"]:
+        raise WorkspaceError("pending recovery records conflict")
+    run_id = str(record["run_id"])
+    report = record["report"]
+    section = _report_section(root, run_id, target_id)
+    if "replaces" not in record:
+        # An earlier version's record: whose an existing section is must be
+        # settled durably first, while the unpromoted baseline can show it.
+        record = {**record, "replaces": _record_replaces(root, state, record)}
+        _write_recovery_record(state, record)
+    replaces = cast("str | None", record["replaces"])
+    _withdraw_if_unrenderable(root, state, record)
+    if (
+        not isinstance(report, str)
+        and section is not None
+        and _text_sha256(section) == replaces
+    ):
+        _remove_report_section(root, run_id, target_id)
+    promoted = _promote_snapshot(
+        state,
+        target_id=target_id,
+        expected_sha256=pending["expected_sha256"],
+        candidate_sha256=pending["candidate_sha256"],
+    )
+    if promoted["action"] == "snapshot_conflict":
+        # Only a concurrent writer can move the baseline.
+        _retire_recovery_record(state, target_id)
+        return None
+    if isinstance(report, str):
+        _write_report(root, run_id, target_id, report, replaces)
+    cleanup = _finalize_cleanup_record(
+        target_id,
+        str(record["revision"]),
+        isinstance(report, str),
+        cast("str | None", report),
+        run_id,
+    )
+    _write_recovery_record(state, cleanup)
+    _complete_cleanup_record(state, cleanup)
+    return cleanup
+
+
+def _settle_discarded_review(
+    state: Path, target_id: str, section_choice: object = None
+) -> None:
+    """Retract or report what a discarded review leaves behind; idempotent.
+
+    Earlier versions wrote the report before promoting and recording the
+    decision, so an interruption left a section no decision backs: that
+    section is retracted. A committed section (see :func:`_section_owner`)
+    was reported, so it stays and coverage keeps the review's outcome;
+    otherwise the change was not reported and the run's coverage says so. A
+    section whose owner is unresolved is kept or retracted only as the
+    discard's ``section_choice`` (or the choice recorded on the review for
+    that section) says; such a choice also overrides a committed reading, as
+    it does for a withdrawn decision whose baseline already advanced.
+    The discard intent is durable first, so an interruption can only finish
+    this discard, never let the review be finalized afterwards.
+    """
+    paths = _existing_pending_paths(state, target_id)
+    if paths is None or _optional_lstat(paths[0], "pending decision") is None:
+        return
+    pending = _read_pending(state, target_id)
+    run_id = str(pending["run_id"])
+    root = state.parent.parent
+    section = _report_section(root, run_id, target_id)
+    if section is not None:
+        if section_choice not in _SECTION_CHOICES:
+            # A choice made for this section before a decision was withdrawn.
+            section_choice = _settled_choice(pending, section)
+        owner = _section_owner(state, pending)
+        if owner == "review" and section_choice is None:
+            return
+        if owner == "unresolved" and section_choice is None:
+            raise _UnresolvedSectionError(_UNRESOLVED_SECTION)
+        if owner == "stale" or section_choice == "retract":
+            _remove_report_section(root, run_id, target_id)
+    manifest = _read_run_manifest(state, run_id)
+    entry = None if manifest is None else manifest["targets"].get(target_id)
+    outcome = None if entry is None else cast("dict[str, str] | None", entry["outcome"])
+    if entry is None or outcome is None or outcome["action"] != "review":
+        return
+    # A review counts as an observation, but discarding it drops the only
+    # captured copy of the change undecided; if the page reverts, no later
+    # check sees it. The run's coverage then names the target and any linked
+    # document left unread instead of reading as complete.
+    reason = "the review was discarded undecided; its change was not reported"
+    unread = _unverified_links(pending)
+    if unread:
+        reason += "; unread linked documents: " + ", ".join(unread)
+    entry["outcome"] = {
+        **outcome,
+        "action": "discarded",
+        "reason": reason[:_MAX_OUTCOME_REASON_CHARS],
+    }
+    _write_run_manifest(state, cast("dict[str, Any]", manifest))
+
+
+def _discard_pending(
+    state: Path, target_id: str, section_choice: str | None = None
+) -> None:
     target_id = _validate_target_id(target_id)
     _recover_pending(state, target_id)
+    if section_choice is None:
+        # The intent is durable before it is settled, so it must be settleable.
+        _require_resolved_section(state, target_id)
     record = {
         "kind": "cleanup",
         "material": None,
@@ -1950,6 +3117,7 @@ def _discard_pending(state: Path, target_id: str) -> None:
         "report_sha256": None,
         "revision": None,
         "run_id": None,
+        "section": section_choice,
         "target_id": target_id,
         "version": _RECOVERY_RECORD_VERSION,
     }
@@ -1969,6 +3137,19 @@ def _handle_monitor_result(
     target_id = str(target["target_id"])
     status = result.get("status")
     if status == "unchanged":
+        if result.get("baseline_upgrade") is True:
+            # Same content, newer link-label representation: adopt it so later
+            # runs compare labelled links.
+            upgraded = _promote_snapshot(
+                state,
+                target_id=target_id,
+                expected_sha256=result.get("previous_sha256"),
+                candidate_sha256=result.get("sha256"),
+                candidate_source=candidate_source,
+                candidate_data=candidate_data,
+            )
+            if upgraded.get("action") != "snapshot_promoted":
+                return {"action": "snapshot_conflict", "target_id": target_id}
         _discard_pending(state, target_id)
         return {"action": "unchanged", "target_id": target_id, "name": target["name"]}
     if status == "baseline":
@@ -1990,9 +3171,17 @@ def _handle_monitor_result(
         }
     if status != "changed":
         raise WorkspaceError("monitor returned an unsupported status")
+    if _report_section(state.parent.parent, run_id, target_id) is not None:
+        # The section is this run's accepted report for the target; a later
+        # revision's decision would replace or retract it.
+        raise WorkspaceError(
+            "target already has a reported change in this run; "
+            "run check again and use its run_id"
+        )
 
     diff = result.get("diff", "")
-    if not isinstance(diff, str):
+    diff_bound = result.get("diff_bound")
+    if not isinstance(diff, str) or diff_bound not in _DIFF_BOUNDS:
         raise WorkspaceError("monitor returned an invalid diff")
     pending = {
         "target_id": target_id,
@@ -2001,6 +3190,7 @@ def _handle_monitor_result(
         "expected_sha256": result.get("previous_sha256"),
         "candidate_sha256": result.get("sha256"),
         "diff_truncated": result.get("diff_truncated") is True,
+        "diff_bound": diff_bound,
         "name": str(target["name"]),
         "url": str(target.get("url", "")),
         "diff": diff,
@@ -2049,6 +3239,20 @@ def _compact_review(review: Mapping[str, object]) -> dict[str, object]:
     return {key: review[key] for key in keys}
 
 
+def _close_resolved_runs(root: Path, state: Path) -> list[dict[str, object]]:
+    """Close earlier runs that are now fully resolved; return their coverage.
+
+    Runs with no report close too, so their manifests never accumulate; their
+    coverage is returned, since a run without a report carries none.
+    """
+    closed_runs: list[dict[str, object]] = []
+    for open_run_id in _open_run_ids(state):
+        closed = close_run(root, run_id=open_run_id)
+        if closed["action"] == "run_closed":
+            closed_runs.append(closed)
+    return closed_runs
+
+
 def check(
     workspace: str | Path,
     targets: str | Path,
@@ -2067,26 +3271,47 @@ def check(
     _validate_link_options(link_depth, max_links)
     root = _workspace(workspace)
     configured_targets = load_targets(targets)
-    targets_by_id = {str(target["target_id"]): target for target in configured_targets}
+    active_ids = {
+        str(target["target_id"])
+        for target in configured_targets
+        if target["action"] != "skip_disabled"
+    }
     existing = _collect_pending_reviews(
         root, _target_review_contexts(configured_targets)
     )
-    existing_reviews = cast("list[dict[str, object]]", existing["reviews"])
-    retained_reviews: list[dict[str, object]] = []
-    pending_ids: set[str] = set()
-    for review in existing_reviews:
-        target_id = str(review["target_id"])
-        target = targets_by_id.get(target_id)
-        if target is None or target["action"] == "skip_disabled":
-            discard_pending(root, target_id)
-            continue
-        retained_reviews.append(review)
-        pending_ids.add(target_id)
+    # Reviews of disabled or removed targets are never discarded implicitly:
+    # the candidate may be the only copy of a transient change, and only an
+    # explicit discard returns what is dropped (and its coverage) to the caller.
+    retained_reviews = [
+        review
+        if review["target_id"] in active_ids
+        else {**review, "target_inactive": True}
+        for review in cast("list[dict[str, object]]", existing["reviews"])
+    ]
+    # A blocked recovery keeps its target out of this run: nothing may be
+    # fetched or ingested for it until the blocked transaction is settled.
+    blocked = {
+        str(item["target_id"]): str(item["error"])
+        for item in cast("list[dict[str, object]]", existing.get("blocked", []))
+    }
+    pending_ids = {str(review["target_id"]) for review in retained_reviews} | set(
+        blocked
+    )
 
     state = _state_dir(root)
     run_id = _new_run_id()
+    _reconcile_open_runs(state, active_ids, active_ids - pending_ids, run_id)
+    closed_runs = _close_resolved_runs(root, state)
     outcomes: list[dict[str, object]] = list(retained_reviews)
     for target in configured_targets:
+        if str(target["target_id"]) in blocked:
+            outcomes.append({
+                "action": "error",
+                "target_id": target["target_id"],
+                "name": target["name"],
+                "error": blocked[str(target["target_id"])],
+            })
+            continue
         if str(target["target_id"]) in pending_ids:
             continue
         if target["action"] == "skip_disabled":
@@ -2156,7 +3381,24 @@ def check(
                 "name": target["name"],
                 "error": str(exc),
             })
-    return {"run_id": run_id, "targets": outcomes}
+    requested = {
+        str(item["target_id"]): {"name": str(item["name"]), "outcome": None}
+        for item in outcomes
+        if item.get("action") == "agent_fetch_required"
+    }
+    if requested:
+        _write_run_manifest(
+            state,
+            {
+                "schema": _RUN_SCHEMA,
+                "run_id": run_id,
+                "targets": requested,
+            },
+        )
+    result: dict[str, object] = {"run_id": run_id, "targets": outcomes}
+    if closed_runs:
+        result["closed_runs"] = closed_runs
+    return result
 
 
 def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
@@ -2172,8 +3414,16 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
     link_depth: int = _DEFAULT_LINK_DEPTH,
     max_links: int = _MAX_LINKS,
     linked_documents_path: str | Path | None = None,
+    fidelity: str = "verbatim",
 ) -> dict[str, object]:
     """Ingest content fetched by the main agent.
+
+    ``fidelity`` is the agent's declaration about the page text: ``verbatim``
+    for the complete source text, ``partial`` when the fetch tool summarized,
+    paraphrased, truncated, or quote-limited it. A partial page, or a
+    ``text/plain`` page without a complete link list while links are traversed,
+    is never an observation: nothing is recorded except the run outcome
+    ``fetch_incomplete``, so it cannot create a baseline or an ``unchanged``.
 
     With ``linked_documents_path`` (agent mode; use an empty JSON array on the
     first call), newly added linked documents are read from the agent's
@@ -2199,9 +3449,33 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
         if linked_documents_path is None
         else _read_agent_linked_documents(Path(linked_documents_path))
     )
+    if fidelity not in _FETCH_FIDELITIES:
+        raise WorkspaceError("fidelity must be verbatim or partial")
     state = _state_dir(root)
+    _run_target_entry(state, run_id, target_id)
     if _existing_pending_paths(state, target_id) is not None:
         raise WorkspaceError("target already has a pending review")
+    content_type_main = content_type.split(";", 1)[0].strip().lower()
+    incomplete_reason = (
+        "partial_fetch"
+        if fidelity == "partial"
+        else "links_missing"
+        if link_depth > 0
+        and links_path is None
+        and content_type_main in {"", "text/plain"}
+        else None
+    )
+    if incomplete_reason is not None:
+        _record_run_outcome(
+            state, run_id, target_id, "fetch_incomplete", reason=incomplete_reason
+        )
+        return {
+            "action": "fetch_incomplete",
+            "reason": incomplete_reason,
+            "run_id": run_id,
+            "target_id": target_id,
+            "name": target["name"],
+        }
     source_arguments = [
         "--input",
         str(input_path),
@@ -2212,12 +3486,6 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
     ]
     if links_path is not None:
         source_arguments.extend(["--navigation-links", str(links_path)])
-    content_type_main = content_type.split(";", 1)[0].strip().lower()
-    link_evidence_incomplete = (
-        link_depth > 0
-        and links_path is None
-        and content_type_main in {"", "text/plain"}
-    )
     result = _monitor_target_from_source(
         state,
         target,
@@ -2225,7 +3493,6 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
         source_arguments,
         link_depth=link_depth,
         max_links=max_links,
-        link_evidence_incomplete=link_evidence_incomplete,
         agent_documents=agent_documents,
     )
     if result.get("action") == "agent_links_required":
@@ -2237,8 +3504,9 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
             "link_depth": link_depth,
             "max_links": max_links,
         }
-    if result.get("action") in {"baseline_created", "unchanged", "review"}:
+    if result.get("action") in _OBSERVED_OUTCOMES:
         _try_record_observation(state, target_id, "last_checked_at")
+    _record_run_outcome(state, run_id, target_id, str(result["action"]))
     return result
 
 
@@ -2277,6 +3545,18 @@ def _validate_pending_context(pending: Mapping[str, object]) -> None:
     _validate_interests(pending.get("interests"))
     if "link_review" in pending:
         _validate_link_review(pending["link_review"])
+    if pending.get("diff_bound") not in _DIFF_BOUNDS:
+        raise WorkspaceError("pending decision is invalid")
+    if "settled_section" in pending:
+        settled = pending["settled_section"]
+        if (
+            not isinstance(settled, dict)
+            or set(cast("dict[str, object]", settled)) != {"choice", "sha256"}
+            or cast("dict[str, object]", settled)["choice"] not in _SECTION_CHOICES
+            or not isinstance(cast("dict[str, object]", settled)["sha256"], str)
+            or not _SHA256_RE.fullmatch(cast("dict[str, str]", settled)["sha256"])
+        ):
+            raise WorkspaceError("pending decision is invalid")
 
 
 def _read_pending_json(path: Path) -> object:
@@ -2411,16 +3691,31 @@ def _pending_review(
         context = _review_context(pending)
         if current_context == {}:
             context["interests"] = []
+    diff = str(pending["diff"])
+    baseline = _read_snapshot(state / "snapshots" / f"{target_id}.txt")
+    if not _diff_groups(diff) and baseline is not None:
+        # An earlier version stored only an omission notice for a large diff;
+        # show the changed lines instead so the reviewer can judge them.
+        diff, _ = monitor.line_set_diff(
+            candidate_data.decode("utf-8").splitlines(),
+            baseline.decode("utf-8").splitlines(),
+        )
 
+    unresolved = _is_unresolved(
+        state,
+        pending,
+        _report_section(state.parent.parent, str(pending["run_id"]), target_id),
+    )
     return {
         "action": "review",
         "run_id": pending["run_id"],
         "target_id": target_id,
         "revision": pending["revision"],
         **context,
-        "diff": pending["diff"],
+        "diff": diff,
         "diff_truncated": pending["diff_truncated"],
         **({"link_review": pending["link_review"]} if "link_review" in pending else {}),
+        **({"report_section": "unresolved"} if unresolved else {}),
     }
 
 
@@ -2482,7 +3777,9 @@ def _collect_pending_reviews(
             _prepare_pending_for_read(state, pending_target_id)
         except WorkspaceError as exc:
             record = _read_recovery_record(state, pending_target_id)
-            if record is None or record["kind"] != "archive":
+            if not isinstance(
+                exc, (_UnresolvedSectionError, _DeferredReportError)
+            ) and (record is None or record["kind"] != "archive"):
                 raise
             if pending_target_id == target_id:
                 raise
@@ -2528,31 +3825,111 @@ def _collect_pending_reviews(
     return result
 
 
-def discard_pending(workspace: str | Path, target_id: str) -> dict[str, object]:
-    """Discard one pending review so a conflicted target can be checked again."""
-    root = _workspace(workspace)
-    state = _state_dir(root)
-    intent = _read_recovery_record(state, target_id)
-    if intent is not None and intent["kind"] == "archive":
-        try:
-            _complete_archive(root, state, intent)
-        except WorkspaceError as exc:
-            raise WorkspaceError(
-                f"evidence archival transaction is in progress and blocked: {exc}"
-            ) from exc
-        raise WorkspaceError(
-            "evidence archival transaction was completed during recovery; "
-            "nothing remains to discard"
-        )
-    _prepare_pending_for_read(state, target_id)
-    pending = _read_pending(state, target_id)
-    run_id = str(pending["run_id"])
-    _recover_pending(state, target_id, revision=str(pending["revision"]))
-    _discard_pending(state, target_id)
+def _finish_interrupted_discard(
+    state: Path, target_id: str, intent: Mapping[str, object], section: str | None
+) -> dict[str, object]:
+    """Finish an interrupted discard; one on an unresolved section needs a choice."""
+    if section is not None and intent.get("section") is None:
+        _write_recovery_record(state, {**intent, "section": section})
+    paths = _existing_pending_paths(state, target_id)
+    run_id = None
+    unread: list[str] = []
+    if paths is not None and _optional_lstat(paths[0], "pending decision"):
+        pending = _read_pending(state, target_id)
+        run_id = pending["run_id"]
+        unread = _unverified_links(pending)
+    _recover_pending(state, target_id)
     return {
         "action": "discarded",
         "run_id": run_id,
         "target_id": target_id,
+        **({"unverified_links": unread} if unread else {}),
+    }
+
+
+def discard_pending(
+    workspace: str | Path, target_id: str, *, section: str | None = None
+) -> dict[str, object]:
+    """Discard one pending review so a conflicted target can be checked again.
+
+    ``section`` (``"keep"`` or ``"retract"``) settles a run section an earlier
+    version wrote whose owner is unresolved; it is required only then.
+    """
+    if section not in {None, "keep", "retract"}:
+        raise WorkspaceError("section must be keep or retract")
+    root = _workspace(workspace)
+    state = _state_dir(root)
+    intent = _read_recovery_record(state, target_id)
+    if (
+        intent is not None
+        and intent["kind"] == "cleanup"
+        and intent.get("purpose") == "discard"
+    ):
+        return _finish_interrupted_discard(state, target_id, intent, section)
+    settled = False
+    if (
+        section is not None
+        and intent is not None
+        and intent["kind"] in {"decided", "archive"}
+        and "replaces" not in intent
+    ):
+        # An earlier version's accepted decision waits for exactly this
+        # choice; it settles the section, and the decision then completes.
+        # The review keeps the choice first, so it outlives a withdrawal.
+        replaces = _record_replaces(root, state, intent, section)
+        _record_section_choice(state, target_id, section)
+        intent = {**intent, "replaces": replaces}
+        _write_recovery_record(state, intent)
+        settled = True
+    if intent is not None and intent["kind"] == "archive":
+        try:
+            completed = _complete_archive(root, state, intent)
+        except _WithdrawnDecisionError:
+            if settled:
+                _retract_settled_section(state, target_id)
+                raise
+            # A frozen report that can never be written no longer binds the
+            # review, which can be discarded like any other.
+            intent = None
+        except WorkspaceError as exc:
+            raise WorkspaceError(
+                f"evidence archival transaction is in progress and blocked: {exc}"
+            ) from exc
+        else:
+            if settled:
+                return completed
+            raise WorkspaceError(
+                "evidence archival transaction was completed during recovery; "
+                "nothing remains to discard"
+            )
+    if intent is not None and intent["kind"] == "decided":
+        try:
+            cleanup = _complete_decision(root, state, intent)
+        except _WithdrawnDecisionError:
+            if settled:
+                # The choice settled the section; the review stays pending
+                # for a corrected decision instead of being discarded.
+                _retract_settled_section(state, target_id)
+                raise
+            cleanup = None
+        if cleanup is not None and settled:
+            return _finalized_result(root, cleanup)
+        if cleanup is not None:
+            raise WorkspaceError(
+                "the accepted decision was completed during recovery; "
+                "nothing remains to discard"
+            )
+    _prepare_pending_for_read(state, target_id)
+    pending = _read_pending(state, target_id)
+    run_id = str(pending["run_id"])
+    unread = _unverified_links(pending)
+    _recover_pending(state, target_id, revision=str(pending["revision"]))
+    _discard_pending(state, target_id, section)
+    return {
+        "action": "discarded",
+        "run_id": run_id,
+        "target_id": target_id,
+        **({"unverified_links": unread} if unread else {}),
     }
 
 
@@ -2743,8 +4120,15 @@ def _validate_archive_intent(record: dict[str, object]) -> dict[str, object]:
     report = record.get("report")
     metadata_text = record.get("metadata")
     diff = record.get("diff")
+    replaces = record.get("replaces")
     valid = (
-        frozenset(record) == _INTENT_FIELDS
+        frozenset(record) - {"replaces"} == _INTENT_FIELDS
+        and (
+            replaces is None
+            or (
+                isinstance(replaces, str) and _SHA256_RE.fullmatch(replaces) is not None
+            )
+        )
         and isinstance(diff, str)
         and isinstance(report, str)
         and 0 < len(report.encode("utf-8")) <= _MAX_ARCHIVE_REPORT_BYTES
@@ -2842,6 +4226,18 @@ def _read_receipt(
     return metadata, receipt
 
 
+def _remove_staged_evidence(root: Path, ingestion_id: str) -> None:
+    """Remove a bundle that :func:`_read_receipt` found staged without a receipt."""
+    evidence = _evidence_directory(root, create=False)
+    if evidence is None or _optional_lstat(evidence / ingestion_id, "bundle") is None:
+        return
+    try:
+        shutil.rmtree(evidence / ingestion_id)
+        _fsync_directory(evidence)
+    except OSError as exc:
+        raise WorkspaceError("cannot remove staged evidence") from exc
+
+
 def _install_evidence_file(path: Path, data: bytes, description: str) -> None:
     """Install one bundle file atomically, reusing identical bytes."""
     info = _optional_lstat(path, description)
@@ -2916,6 +4312,13 @@ def _complete_archive(
     target_id = str(intent["target_id"])
     existing = _read_receipt(root, str(intent["ingestion_id"]))
     if existing is None:
+        if "replaces" not in intent:
+            # An earlier version's intent: settle whose an existing section is
+            # while the unpromoted baseline still shows it.
+            intent = {**intent, "replaces": _record_replaces(root, state, intent)}
+            _write_recovery_record(state, intent)
+        # Earlier versions froze archives before rendering their report.
+        _withdraw_if_unrenderable(root, state, intent)
         try:
             pending = _read_pending(state, target_id)
             candidate = _read_text_bytes(_candidate_path(state, target_id), "candidate")
@@ -2955,7 +4358,13 @@ def _complete_archive(
             promoted.get("action") == "snapshot_promoted",
             "snapshot conflict; archive transaction preserved",
         )
-        _write_report(root, str(intent["run_id"]), target_id, str(intent["report"]))
+        _write_report(
+            root,
+            str(intent["run_id"]),
+            target_id,
+            str(intent["report"]),
+            cast("str | None", intent["replaces"]),
+        )
         _install_evidence_file(
             bundle / "committed.json",
             _archive_receipt_text(intent).encode("utf-8"),
@@ -2988,6 +4397,7 @@ def _prepare_archive(
     target_id: str,
     report: str,
     targets: str | Path | None,
+    replaces: str | None = None,
 ) -> dict[str, object]:
     """Validate and freeze one material decision, then complete its archive."""
     if targets is None:
@@ -3000,11 +4410,8 @@ def _prepare_archive(
         raise WorkspaceError(
             "target is not active in the current configuration; evidence not archived"
         )
+    # ``finalize`` has already checked that the baseline is current.
     pending = _read_pending(state, target_id)
-    snapshot = _read_snapshot(state / "snapshots" / f"{target_id}.txt")
-    snapshot_sha256 = None if snapshot is None else hashlib.sha256(snapshot).hexdigest()
-    if snapshot_sha256 not in {pending["expected_sha256"], pending["candidate_sha256"]}:
-        return {"action": "snapshot_conflict", "target_id": target_id}
     context = _target_review_contexts([target])[target_id]
     review = _pending_review(state, target_id, current_context=context)
     candidate = _read_text_bytes(_candidate_path(state, target_id), "candidate")
@@ -3041,6 +4448,7 @@ def _prepare_archive(
         "kind": "archive",
         "metadata": metadata,
         "metadata_sha256": _text_sha256(metadata),
+        "replaces": replaces,
         "report": report,
         "report_sha256": _text_sha256(report),
         "revision": review["revision"],
@@ -3099,11 +4507,291 @@ def _finalize_from_receipt(
     return _archive_result(root, receipt)
 
 
+def _validate_evidence(value: object) -> list[str]:
+    """Validate the monitored-evidence excerpts a material decision quotes."""
+    if (
+        not isinstance(value, list)
+        or not 1 <= len(cast("list[object]", value)) <= _MAX_EVIDENCE_EXCERPTS
+    ):
+        raise WorkspaceError(
+            "material decisions require 1 to "
+            f"{_MAX_EVIDENCE_EXCERPTS} evidence excerpts"
+        )
+    excerpts: list[str] = []
+    for item in cast("list[object]", value):
+        if (
+            not isinstance(item, str)
+            or len(item) > _MAX_EVIDENCE_CHARS
+            or not any(character.isalnum() for character in item)
+        ):
+            raise WorkspaceError("evidence excerpts must be short non-blank text")
+        excerpts.append(item)
+    return excerpts
+
+
+def _evidence_text(text: str) -> str:
+    """Collapse whitespace and Markdown block-quote markers for matching."""
+    return " ".join(re.sub(r"(?m)^[ \t]*(?:>[ \t]?)+", "", text).split())
+
+
+_Change = tuple[list[str], list[str]]
+
+
+def _diff_groups(diff: str, *, bound: str | None = None) -> list[_Change]:
+    """Return the normalized (added, removed) texts of each change of a diff.
+
+    Consecutive changed lines form one change, and a removed line after an
+    added one starts the next, so the moved-line pairs of a reorder listing
+    stay separate. A line-set section has no positions, so its lines are
+    never joined (lines it lists together need not be adjacent), and the
+    whole section is one change: a phrase on both a removed and an added line
+    there, such as the unchanged part of an edited line, is neither gained
+    nor lost.
+
+    ``bound`` is the output bound that cut the diff, if any. A ``"bytes"`` cut
+    may end inside a word or number (``$5`` of ``$50``), so the last word is
+    dropped. A line-set section the cut ended lists its removed and added
+    lines alternately, so a removed line balancing a listed added one may be
+    missing: its added lines count only once a ``+`` line without a ``-``
+    line before it shows that every removed line was listed.
+    """
+    lines = diff.splitlines()
+    if lines[:2] == ["--- previous", "+++ current"]:
+        # File headers occur only as the preamble; a later line that looks
+        # like one is page content in a change.
+        lines = lines[2:]
+    if bound == "bytes" and lines:
+        lines[-1] = re.sub(r"\S*$", "", lines[-1])
+    positional = True
+    groups: list[tuple[list[str], list[str], bool]] = []
+    current: tuple[list[str], list[str], bool] | None = None
+    removed_listed = True
+    previous_sign = ""
+    for line in lines:
+        if line.startswith("@@"):
+            positional = monitor.LINE_SET_DIFF_NOTICE not in line
+            current = None if positional else ([], [], False)
+            if current is not None:
+                groups.append(current)
+            removed_listed = positional
+            previous_sign = ""
+            continue
+        if line[:1] not in {"+", "-"}:
+            # Context ends a change; a line-set section has no context lines.
+            current = None
+            continue
+        if current is None or (positional and line[0] == "-" and current[0]):
+            current = ([], [], positional)
+            groups.append(current)
+        if line[0] == "+" and previous_sign != "-":
+            removed_listed = True
+        previous_sign = line[0]
+        (current[0] if line[0] == "+" else current[1]).append(line[1:])
+    if bound is not None and not removed_listed:
+        # The cut ended a line-set section before all its removed lines.
+        groups[-1][0].clear()
+    changes: list[_Change] = []
+    for added, removed, joined in groups:
+        sides = [
+            (["\n".join(side)] if side else []) if joined else side
+            for side in (added, removed)
+        ]
+        if sides[0] or sides[1]:
+            changes.append((
+                [_evidence_text(text) for text in sides[0]],
+                [_evidence_text(text) for text in sides[1]],
+            ))
+    return changes
+
+
+def _occurrences(text: str, excerpt: str) -> int:
+    """Count an excerpt in normalized text, never inside a longer number."""
+    pattern = re.escape(excerpt)
+    if excerpt[0].isdigit():
+        pattern = r"(?<!\d)(?<!\d[.,])" + pattern
+    if excerpt[-1].isdigit():
+        pattern += r"(?!\d|[.,]\d)"
+    return len(re.findall(pattern, text))
+
+
+def _verbatim_linked_texts(pending: Mapping[str, object]) -> list[str]:
+    link_review = pending.get("link_review")
+    if not isinstance(link_review, Mapping):
+        return []
+    documents = cast("Mapping[str, object]", link_review)["documents"]
+    texts: list[str] = []
+    for document in cast("list[Mapping[str, object]]", documents):
+        if document.get("fidelity") != "verbatim":
+            continue
+        text = _evidence_text(str(document["text"]))
+        if document.get("truncated") is not False:
+            # The bound may split the last word or number ("$5" of "$50"):
+            # only text before it is known to be verbatim.
+            text = text.rpartition(" ")[0]
+        texts.append(text)
+    return texts
+
+
+def _unverified_links(pending: Mapping[str, object]) -> list[str]:
+    """Return linked documents that failed or whose fidelity is unknown."""
+    link_review = pending.get("link_review")
+    if not isinstance(link_review, Mapping):
+        return []
+    documents = cast("Mapping[str, object]", link_review)["documents"]
+    return [
+        str(document["url"])
+        for document in cast("list[Mapping[str, object]]", documents)
+        if document.get("fidelity") != "verbatim"
+    ]
+
+
+def _retained_changes(pending: Mapping[str, object]) -> list[_Change]:
+    """Return the changes a review's retained (possibly bounded) diff shows.
+
+    A review from an earlier version did not record which bound, if any, cut
+    its diff; a truncated one shows it in the diff's size (see
+    :func:`_inferred_bound`).
+    """
+    diff = str(pending["diff"])
+    if "diff_bound" in pending:
+        bound = cast("str | None", pending["diff_bound"])
+    else:
+        bound = _inferred_bound(diff) if pending.get("diff_truncated") else None
+    return _diff_groups(diff, bound=bound)
+
+
+def _changed(text: str, is_removed: bool, changes: Sequence[_Change]) -> bool:
+    """Return whether any (added, removed) change gains (or loses) ``text``."""
+    sign = -1 if is_removed else 1
+    return any(
+        sign
+        * (
+            sum(_occurrences(item, text) for item in added)
+            - sum(_occurrences(item, text) for item in removed)
+        )
+        > 0
+        for added, removed in changes
+    )
+
+
+def _check_report_evidence(
+    pending: Mapping[str, object],
+    report: str,
+    evidence: Sequence[str],
+    *,
+    candidate: bytes,
+    baseline: bytes,
+    promoted: bool = False,
+) -> None:
+    """Bind a material report to its source URL and the change itself.
+
+    An added excerpt must occur more often in the candidate than in the
+    baseline (or in verbatim linked-document text); a ``Removed: <excerpt>``
+    must occur less often. Both are quoted the same way in the report. Whole
+    versions are compared, so a passage present in both is never evidence,
+    and neither a truncated nor an omitted diff hides a genuine change. A
+    change of position counts too: an excerpt gained (or lost) within one
+    change of the versions' positional diff, such as a swapped price, is
+    evidence even when both versions contain it equally often. A number never
+    matches inside a longer number (``$5`` is not in ``$50``), in the
+    versions, in linked documents, or in the report's quotation.
+
+    Either way, an excerpt must occur contiguously in the version it claims
+    (the candidate, or the baseline for a removal), so lines a diff lists
+    together never form a sentence the page did not contain.
+
+    ``promoted`` means an earlier version advanced the baseline before it
+    recorded the decision; only the review's retained diff and the candidate
+    then remain. A retained diff may be bounded, so a removed excerpt must
+    also be absent from the candidate, and its last word may be clipped, so it
+    is dropped. Without retained changed lines, the change itself is
+    unverifiable: only verbatim linked-document text is evidence.
+    """
+    if str(pending["url"]) not in report:
+        raise WorkspaceError("material report must cite the monitored URL")
+    linked = _verbatim_linked_texts(pending)
+    current = _evidence_text(candidate.decode("utf-8"))
+    previous = _evidence_text(baseline.decode("utf-8"))
+    changes = _retained_changes(pending) if promoted else [([current], [previous])]
+    positional: list[_Change] | None = None
+    quoted = _evidence_text(report)
+    for index, excerpt in enumerate(evidence, start=1):
+        normalized = _evidence_text(excerpt)
+        is_removed = normalized.startswith(_REMOVED_PREFIX)
+        text = normalized[len(_REMOVED_PREFIX) :] if is_removed else normalized
+        # Verbatim linked text is checked first: it needs no diff of the page.
+        linked_found = not is_removed and any(
+            _occurrences(document, text) > 0 for document in linked
+        )
+        found = linked_found or _changed(text, is_removed, changes)
+        if not found and not promoted:
+            if positional is None:
+                diff, _, _ = monitor._bounded_diff(  # pyright: ignore[reportPrivateUsage]
+                    candidate.decode("utf-8"),
+                    baseline.decode("utf-8"),
+                    max_diff_lines=sys.maxsize,
+                    max_diff_bytes=sys.maxsize,
+                )
+                positional = _diff_groups(diff)
+            found = _changed(text, is_removed, positional)
+        if found and not linked_found:
+            in_candidate = _occurrences(current, text) > 0
+            found = (
+                not in_candidate
+                if is_removed and promoted
+                else in_candidate
+                if not is_removed
+                else _occurrences(previous, text) > 0
+            )
+        if not found and promoted and not changes:
+            raise WorkspaceError(
+                f"evidence excerpt {index} cannot be verified: an earlier version "
+                "advanced the baseline without keeping this change's diff, so "
+                "only verbatim linked-document text can be quoted; otherwise "
+                "discard the review so its run reports the change as discarded"
+            )
+        if not found:
+            side = "removed" if is_removed else "added"
+            raise WorkspaceError(
+                f"evidence excerpt {index} is not {side} text of this change"
+            )
+        if not _occurrences(quoted, normalized):
+            raise WorkspaceError(f"report must quote evidence excerpt {index}")
+
+
+def _report_section(root: Path, run_id: str, target_id: str) -> str | None:
+    """Return a target's managed section in its run report, if present."""
+    if _optional_lstat(root / _OUTPUT_DIR / _REPORT_DIR, "report directory") is None:
+        return None
+    existing = _read_optional_report(_report_path(_report_dir(root), run_id))
+    return None if existing is None else _section_in(existing, target_id)
+
+
+def _section_in(report: bytes, target_id: str) -> str | None:
+    """Return a target's managed section in a run report's bytes, if present."""
+    text = report.decode("utf-8")
+    start_marker = f"<!-- wsum:target {target_id}:start -->\n"
+    end_marker = f"\n<!-- wsum:target {target_id}:end -->"
+    start = text.find(start_marker)
+    end = text.find(end_marker, max(start, 0))
+    if start < 0 or end < 0:
+        return None
+    return text[start + len(start_marker) : end]
+
+
 def _validate_decision(
     payload: Mapping[str, object],
-) -> tuple[str, str, bool, str | None]:
-    """Validate a decision and return its target, revision, materiality, and report."""
-    unsupported = set(payload) - {"material", "report", "revision", "target_id"}
+) -> tuple[str, str, bool, str | None, list[str]]:
+    """Validate a decision; return target, revision, materiality, report, evidence."""
+    unsupported = set(payload) - {
+        "accept_truncated",
+        "accept_unverified_links",
+        "evidence",
+        "material",
+        "report",
+        "revision",
+        "target_id",
+    }
     if unsupported:
         raise WorkspaceError("decision contains unsupported fields")
     target_id = payload.get("target_id")
@@ -3117,12 +4805,19 @@ def _validate_decision(
         raise WorkspaceError("material must be a boolean")
 
     report: str | None = None
+    evidence: list[str] = []
     if material:
         report_value = payload.get("report")
         if not isinstance(report_value, str) or not report_value:
             raise WorkspaceError("material decisions require a non-empty report")
         report = report_value
-    return target_id, revision, material, report
+        evidence = _validate_evidence(payload.get("evidence"))
+    elif "evidence" in payload:
+        raise WorkspaceError("non-material decisions take no evidence")
+    for field in ("accept_truncated", "accept_unverified_links"):
+        if field in payload and (payload[field] is not True or material):
+            raise WorkspaceError(f"{field} must be true on a non-material decision")
+    return target_id, revision, material, report, evidence
 
 
 def _finalize_record_matches(
@@ -3157,6 +4852,132 @@ def _finalized_result(root: Path, record: Mapping[str, object]) -> dict[str, obj
     return result
 
 
+def _manual_review(
+    pending: Mapping[str, object], payload: Mapping[str, object]
+) -> dict[str, object] | None:
+    """Return why a non-material decision cannot yet clear this review.
+
+    Each acknowledgment covers one kind of gap: a bounded diff or omitted
+    links, and linked documents that failed or whose fidelity is unknown.
+    Neither field stands in for the other.
+    """
+    unverified = _unverified_links(pending)
+    required = [
+        field
+        for field, needed in (
+            ("accept_truncated", pending["diff_truncated"] is True),
+            ("accept_unverified_links", bool(unverified)),
+        )
+        if needed and payload.get(field) is not True
+    ]
+    if not required:
+        return None
+    return {
+        "action": "manual_review_required",
+        "target_id": pending["target_id"],
+        "required": required,
+        **({"unverified_links": unverified} if unverified else {}),
+    }
+
+
+def _finalize_baseline(state: Path, pending: Mapping[str, object]) -> bytes | None:
+    """Return the review's baseline, or the candidate once already promoted.
+
+    ``None`` means the snapshot is neither, so the review is stale.
+    """
+    baseline = _read_snapshot(state / "snapshots" / f"{pending['target_id']}.txt")
+    digest = None if baseline is None else hashlib.sha256(baseline).hexdigest()
+    if digest not in {pending["expected_sha256"], pending["candidate_sha256"]}:
+        return None
+    return b"" if baseline is None else baseline
+
+
+def _verify_decision(
+    root: Path,
+    state: Path,
+    pending: Mapping[str, object],
+    report: str | None,
+    evidence: Sequence[str],
+    baseline: bytes,
+) -> str | None:
+    """Verify a decision against the old baseline before it is recorded.
+
+    A promoted baseline without a recorded decision comes only from an
+    earlier version. If it already wrote this review's section, that decision
+    is committed and only the identical report may complete it; otherwise a
+    material decision is verified against what remains of the change. Any
+    other section an earlier version wrote must be shown to be stale; the
+    decision then replaces it, and its digest is returned. A keep/retract
+    choice recorded for the section (see :func:`_record_section_choice`)
+    settles it instead: kept, the report follows it; retracted, it is
+    replaced.
+    """
+    target_id = str(pending["target_id"])
+    promoted = hashlib.sha256(baseline).hexdigest() == pending["candidate_sha256"]
+    section = _report_section(root, str(pending["run_id"]), target_id)
+    choice = _settled_choice(pending, section)
+    if promoted and section is not None and choice is None:
+        if report is None or section != report.strip():
+            raise WorkspaceError(
+                "decision does not match the report already written for this review"
+            )
+        return None
+    if _is_unresolved(state, pending, section):
+        # Earlier versions admitted a later revision into a run that had
+        # reported the target, and wrote sections before their decisions.
+        raise _UnresolvedSectionError(_UNRESOLVED_SECTION)
+    if report is None and promoted and not _retained_changes(pending):
+        # Nothing of the change survives to support either verdict.
+        raise WorkspaceError(
+            "this change cannot be verified: an earlier version advanced the "
+            "baseline without keeping its diff; discard the review so its run "
+            "reports the change as discarded"
+        )
+    if report is not None:
+        _check_report_evidence(
+            pending,
+            report,
+            evidence,
+            candidate=_read_text_bytes(_candidate_path(state, target_id), "candidate"),
+            baseline=baseline,
+            promoted=promoted,
+        )
+    if section is None or (
+        choice == "keep" and _section_owner(state, pending) != "stale"
+    ):
+        return None
+    return _text_sha256(section)
+
+
+def _unless_withdrawn(
+    root: Path,
+    state: Path,
+    recovery: dict[str, Any] | None,
+    report: str | None,
+) -> dict[str, Any] | None:
+    """Return the recovery record, or ``None`` once a corrected decision replaces it.
+
+    An accepted decision or frozen archive whose report can never be written
+    is withdrawn; resubmitting that same report fails, and any other decision
+    is then verified like a new one.
+    """
+    if recovery is None or (
+        recovery["kind"] != "decided"
+        and (
+            recovery["kind"] != "archive"
+            or _read_receipt(root, str(recovery["ingestion_id"])) is not None
+        )
+    ):
+        return recovery
+    try:
+        _withdraw_if_unrenderable(root, state, recovery)
+    except _WithdrawnDecisionError:
+        if recovery["report"] == report:
+            raise
+        return None
+    return recovery
+
+
 def finalize(
     workspace: str | Path,
     payload: Mapping[str, object],
@@ -3169,12 +4990,14 @@ def finalize(
     With ``archive_evidence``, a material decision also commits a durable,
     digest-verified evidence bundle under ``internal/evidence/<ingestion-id>/``.
     """
-    target_id, revision, material, report = _validate_decision(payload)
+    target_id, revision, material, report, evidence = _validate_decision(payload)
 
     root = _workspace(workspace)
     state = _state_dir(root)
     commit = _read_commit_record(state, target_id)
-    recovery = _read_recovery_record(state, target_id)
+    recovery = _unless_withdrawn(
+        root, state, _read_recovery_record(state, target_id), report
+    )
     if recovery is not None and recovery["kind"] == "archive":
         return _finalize_archive_intent(root, state, recovery, revision, report)
     archived = _finalize_from_receipt(
@@ -3182,6 +5005,18 @@ def finalize(
     )
     if archived is not None:
         return archived
+    if recovery is not None and recovery["kind"] == "decided":
+        if recovery["revision"] != revision or recovery["report"] != report:
+            raise WorkspaceError("decision does not match the accepted decision")
+        if archive_evidence:
+            raise WorkspaceError(
+                "evidence archival cannot be adopted after the decision was "
+                "accepted without it"
+            )
+        cleanup = _complete_decision(root, state, recovery)
+        if cleanup is None:
+            return {"action": "snapshot_conflict", "target_id": target_id}
+        return _finalized_result(root, cleanup)
     if commit is not None:
         _recover_pending(state, target_id, revision=revision)
         recovery = _read_recovery_record(state, target_id)
@@ -3210,39 +5045,30 @@ def finalize(
         raise WorkspaceError("pending decision target does not match")
     if pending["revision"] != revision:
         raise WorkspaceError("decision revision does not match pending review")
-    if pending["diff_truncated"] is True and not material:
-        return {"action": "manual_review_required", "target_id": target_id}
+    if not material and (manual := _manual_review(pending, payload)) is not None:
+        return manual
+    baseline = _finalize_baseline(state, pending)
+    if baseline is None:
+        return {"action": "snapshot_conflict", "target_id": target_id}
+    replaces = _verify_decision(root, state, pending, report, evidence, baseline)
+    if report is not None:
+        # A section that cannot be stored must be rejected now: once recorded
+        # or frozen for archival, the decision could only be completed as is.
+        _rendered_report(root, str(pending["run_id"]), target_id, report, replaces)
 
     if archive_evidence and report is not None:
-        return _prepare_archive(root, state, target_id, report, targets)
+        return _prepare_archive(root, state, target_id, report, targets, replaces)
 
-    promoted = _promote_snapshot(
-        state,
-        target_id=target_id,
-        expected_sha256=pending["expected_sha256"],
-        candidate_sha256=pending["candidate_sha256"],
+    # The decision is recorded before anything is exposed: an interrupted
+    # finalization is completed (never dropped) by retry, discard, or reads.
+    decision = _decision_record(
+        target_id, revision, report, str(pending["run_id"]), replaces
     )
-    if promoted.get("action") == "snapshot_conflict":
+    _write_recovery_record(state, decision)
+    cleanup = _complete_decision(root, state, decision)
+    if cleanup is None:
         return {"action": "snapshot_conflict", "target_id": target_id}
-
-    report_path: str | None = None
-    if report is not None:
-        report_path = str(
-            _write_report(root, str(pending["run_id"]), target_id, report)
-        )
-    cleanup = _finalize_cleanup_record(
-        target_id,
-        revision,
-        material,
-        report,
-        str(pending["run_id"]),
-    )
-    _write_recovery_record(state, cleanup)
-    _complete_cleanup_record(state, cleanup)
-    result = _finalized_result(root, cleanup)
-    if report_path is not None and result.get("report_path") != report_path:
-        raise WorkspaceError("finalized report path mismatch")
-    return result
+    return _finalized_result(root, cleanup)
 
 
 def _read_decision() -> Mapping[str, object]:
@@ -3301,6 +5127,24 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
 
+    ingest_parser.add_argument(
+        "--fidelity",
+        choices=_FETCH_FIDELITIES,
+        required=True,
+        help=(
+            "verbatim: the complete page text as published; partial: the fetch "
+            "tool summarized, paraphrased, truncated, or quote-limited it"
+        ),
+    )
+
+    failure_parser = subparsers.add_parser("record-failure")
+    failure_parser.add_argument("--run-id", required=True)
+    failure_parser.add_argument("--target-id", required=True)
+    failure_parser.add_argument("--reason", required=True)
+
+    close_parser = subparsers.add_parser("close-run")
+    close_parser.add_argument("--run-id", required=True)
+
     status_parser = subparsers.add_parser("status")
     status_parser.add_argument("--target-id")
 
@@ -3309,6 +5153,7 @@ def _parser() -> argparse.ArgumentParser:
 
     discard_parser = subparsers.add_parser("discard")
     discard_parser.add_argument("--target-id", required=True)
+    discard_parser.add_argument("--section", choices=("keep", "retract"))
 
     finalize_parser = subparsers.add_parser("finalize")
     finalize_parser.add_argument("--archive-evidence", action="store_true")
@@ -3347,7 +5192,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 link_depth=args.link_depth,
                 max_links=args.max_links,
                 linked_documents_path=args.linked_documents,
+                fidelity=args.fidelity,
             )
+        elif args.command == "record-failure":
+            result = record_failure(
+                args.workspace,
+                run_id=args.run_id,
+                target_id=args.target_id,
+                reason=args.reason,
+            )
+        elif args.command == "close-run":
+            result = close_run(args.workspace, run_id=args.run_id)
         elif args.command == "status":
             result = observation_status(args.workspace, target_id=args.target_id)
         elif args.command == "pending":
@@ -3357,7 +5212,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target_id=args.target_id,
             )
         elif args.command == "discard":
-            result = discard_pending(args.workspace, args.target_id)
+            result = discard_pending(
+                args.workspace, args.target_id, section=args.section
+            )
         else:
             result = finalize(
                 args.workspace,

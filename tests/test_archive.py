@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 _RUN_ID = "20261001T000000Z-deadbeef"
 _URL = "https://vendor.example/updates"
 _HEADER = "name,url,publisher,category,keywords,priority,enabled\n"
-_REPORT = "## Vendor\n\nPlans changed.\n"
+_REPORT = f"## Vendor\n\nPlans changed at {_URL}.\n\n> new\n"
 _DIFF = "--- previous\n+++ current\n-old\n+new"
 _DELETE = object()
 
@@ -47,6 +47,7 @@ class _Review:
         }
         if material:
             payload["report"] = report
+            payload["evidence"] = ["new"]
         return payload
 
     def finalize(self, **changes: object) -> dict[str, object]:
@@ -244,7 +245,7 @@ def test_archive_finalize_commits_bundle(tmp_path: Path) -> None:
     assert receipt["material"] is True
     assert review.snapshot.read_text() == "new\n"
     report = tmp_path / "output" / "report" / f"{_RUN_ID}.md"
-    assert "Plans changed." in report.read_text()
+    assert "Plans changed at" in report.read_text()
     assert not review.pending.exists()
     assert not review.intent.exists()
     assert workspace._read_receipt(tmp_path, review.ingestion_id) is not None
@@ -298,6 +299,7 @@ def test_archive_skips_manual_review_for_truncated_non_material(
     assert review.finalize(material=False) == {
         "action": "manual_review_required",
         "target_id": review.target_id,
+        "required": ["accept_truncated"],
     }
     assert not (tmp_path / "internal" / "evidence").exists()
 
@@ -345,7 +347,7 @@ def test_recovery_after_promotion_before_report(
     assert result["ingestion_id"] == review.ingestion_id
     assert (review.bundle / "committed.json").exists()
     report = (tmp_path / "output" / "report" / f"{_RUN_ID}.md").read_text()
-    assert report.count("Plans changed.") == 1
+    assert report.count("Plans changed at") == 1
 
 
 def test_recovery_after_report_before_receipt(
@@ -446,7 +448,8 @@ def test_retry_does_not_touch_newer_pending_revision(tmp_path: Path) -> None:
             "diff": "+newer",
             "diff_truncated": False,
         },
-        _RUN_ID,
+        # A run that reported the change accepts no later revision of it.
+        "20261002T000000Z-deadbeef",
         candidate_data=b"newer\n",
     )
 
@@ -1010,7 +1013,7 @@ def test_archive_limits_are_enforced_before_preparation(
 
 
 def test_large_but_bounded_diff_is_archived(tmp_path: Path) -> None:
-    review = _review(tmp_path, diff="+" + "x" * 200_000)
+    review = _review(tmp_path, diff="+new " + "x" * 199_996)
 
     review.finalize()
 
