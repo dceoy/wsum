@@ -2413,7 +2413,7 @@ def test_clipped_retained_removal_never_ends_inside_a_number() -> None:
 
     def check_excerpt(excerpt: str) -> None:
         workspace._check_report_evidence(
-            {"url": _A, "diff": diff, "diff_truncated": True},
+            {"url": _A, "diff": diff, "diff_truncated": True, "diff_bound": "bytes"},
             f"{_A}\n\n> {excerpt}\n",
             [excerpt],
             candidate=candidate,
@@ -2935,19 +2935,90 @@ def test_legacy_decision_settles_the_stale_section_before_promoting(
     assert ("> Limit 5" in text) is material
 
 
-def test_legacy_non_material_decision_on_an_unresolved_section_is_withdrawn(
-    tmp_path: Path,
-) -> None:
+def _legacy_decision(tmp_path: Path, report: str | None) -> tuple[str, str, str]:
+    """An earlier version accepted a decision on an unresolved section, then stopped.
+
+    Returns:
+        The target ID, the run ID, and the review's revision.
+    """
     target_id, run_id, revision = _in_run_baseline_section(tmp_path)
-    state = _state(tmp_path)
-    record = workspace._decision_record(target_id, revision, None, run_id)
+    record = workspace._decision_record(target_id, revision, report, run_id)
     del record["replaces"]
-    workspace._write_recovery_record(state, record)
-    assert workspace.pending_reviews(tmp_path)["reviews"]
-    assert workspace._read_recovery_record(state, target_id) is None
+    workspace._write_recovery_record(_state(tmp_path), record)
+    return target_id, run_id, revision
+
+
+def _assert_blocked(tmp_path: Path, target_id: str) -> None:
+    listed = workspace.pending_reviews(tmp_path)
+    assert listed["reviews"] == []
+    assert cast("list[dict[str, str]]", listed["blocked"])[0]["target_id"] == target_id
+
+
+@pytest.mark.parametrize(
+    ("report", "choice"),
+    [
+        (None, "retract"),
+        (None, "keep"),
+        (f"{_A}\n\n> Limit 5 (corrected)\n", "retract"),
+        (f"{_A}\n\n> Limit 5 (corrected)\n", "keep"),
+    ],
+)
+def test_legacy_decision_on_an_unresolved_section_waits_for_a_choice(
+    tmp_path: Path, report: str | None, choice: str
+) -> None:
+    target_id, run_id, revision = _legacy_decision(tmp_path, report)
+    state = _state(tmp_path)
+    record = workspace._read_recovery_record(state, target_id)
+    _assert_blocked(tmp_path, target_id)
+    assert close_run(tmp_path, run_id=run_id)["blocked"] == 1
+    with pytest.raises(WorkspaceError, match="section 'keep'"):
+        workspace.discard_pending(tmp_path, target_id)
+    if report is not None:
+        with pytest.raises(WorkspaceError, match="section 'keep'"):
+            finalize(tmp_path, _limit_decision(target_id, revision, report))
+    # Nothing is published or dropped until the choice is made.
+    assert workspace._read_recovery_record(state, target_id) == record
     snapshot = state / "snapshots" / f"{target_id}.txt"
     assert snapshot.read_text() == "Limit 4\n"
+    assert "corrected" not in _report_text(tmp_path, run_id)
+    result = workspace.discard_pending(tmp_path, target_id, section=choice)
+    assert result["action"] == "finalized"
+    assert snapshot.read_text() == "Limit 5\n"
+    closed = close_run(tmp_path, run_id=run_id)
+    # The accepted decision completed, so the review stays observed.
+    assert closed["not_observed"] == []
+    if report is None and choice == "retract":
+        assert closed["report_path"] is None
+        return
+    text = _report_text(tmp_path, run_id)
+    assert ("> Limit 5\n" in text) is (choice == "keep")
+    assert ("corrected" in text) is (report is not None)
+
+
+def test_promoted_legacy_non_material_decision_never_keeps_a_section_silently(
+    tmp_path: Path,
+) -> None:
+    target_id, run_id, revision = _legacy_decision(tmp_path, None)
+    state = _state(tmp_path)
+    pending = workspace._read_pending(state, target_id)
+    # The decision promoted its candidate, then stopped before cleanup.
+    workspace._promote_snapshot(
+        state,
+        target_id=target_id,
+        expected_sha256=pending["expected_sha256"],
+        candidate_sha256=pending["candidate_sha256"],
+    )
+    assert workspace._section_owner(state, pending) == "review"
+    _assert_blocked(tmp_path, target_id)
+    decision = {"target_id": target_id, "revision": revision, "material": False}
+    with pytest.raises(WorkspaceError, match="section 'keep'"):
+        finalize(tmp_path, decision)
     assert "> Limit 5" in _report_text(tmp_path, run_id)
+    result = workspace.discard_pending(tmp_path, target_id, section="retract")
+    assert result["action"] == "finalized"
+    closed = close_run(tmp_path, run_id=run_id)
+    assert closed["report_path"] is None
+    assert closed["not_observed"] == []
 
 
 @pytest.mark.parametrize("kind", ["decided", "archive"])
@@ -2975,6 +3046,14 @@ def test_accepted_second_revision_is_reported_after_the_first(
         )
         del intent["replaces"]
         workspace._write_recovery_record(state, intent)
+    # The first report looks just like an unaccepted draft: only a person can
+    # say the section is kept, and nothing is published or archived until then.
+    _assert_blocked(tmp_path, target_id)
+    assert "> see note" not in _report_text(tmp_path, run_id)
+    assert not list((tmp_path / "internal").glob("evidence/*/committed.json"))
+    result = workspace.discard_pending(tmp_path, target_id, section="keep")
+    assert result["action"] == "finalized"
+    assert ("evidence_path" in result) is (kind == "archive")
     assert workspace.pending_reviews(tmp_path)["reviews"] == []
     text = _report_text(tmp_path, run_id)
     assert text.count(f"<!-- wsum:target {target_id}:start -->") == 1
@@ -3021,10 +3100,16 @@ def test_restored_diff_at_the_default_bound_counts_as_cut(tmp_path: Path) -> Non
     _, target_id, revision = _restore_omitted_review(tmp_path)
     state = _state(tmp_path)
     run_id = str(workspace._read_pending(state, target_id)["run_id"])
-    diff = "\n".join(["--- previous", "+++ current", *(["+x"] * 300)])
-    intent = {"target_id": target_id, "revision": revision, "diff": diff}
+    # Many short lines reach only the line bound: every listed line is whole.
+    lines = ["--- previous", "+++ current", *(["+x"] * 198)]
+    intent = {"target_id": target_id, "revision": revision, "diff": "\n".join(lines)}
     workspace._restore_frozen_diff(state, intent)
+    assert workspace._read_pending(state, target_id)["diff_bound"] == "lines"
+    # A listing at the byte bound may end mid-word.
+    wide = "\n".join(["--- previous", "+++ current", "+" + "x" * 65_600])[:65_536]
+    workspace._restore_frozen_diff(state, {**intent, "diff": wide})
     assert workspace._read_pending(state, target_id)["diff_bound"] == "bytes"
+    diff = wide
     # Another revision's intent never rewrites this review.
     workspace._restore_frozen_diff(state, {**intent, "revision": "b" * 32, "diff": "x"})
     assert workspace._read_pending(state, target_id)["diff"] == diff
@@ -3140,3 +3225,212 @@ def test_retried_discard_reports_the_discard_it_completes(
         },
     )
     assert workspace.discard_pending(tmp_path, target_id)["run_id"] is None
+
+
+# --- Review 6261260767 follow-ups ---
+
+
+def test_page_line_like_a_file_header_stays_in_its_change() -> None:
+    rows = [f"row {index}" for index in range(3000)]
+    old = "\n".join(["Header", "-- previous", *rows, "May Fee $5"]) + "\n"
+    new = "\n".join([*rows, "June Fee $5"]) + "\n"
+    result = monitor.compare_text(new, old, max_diff_lines=200)
+    diff = str(result["diff"])
+    # The removed page line "-- previous" is listed as "--- previous".
+    assert diff.count("--- previous") == 2
+    _promoted_check("June Fee $5", diff, new, diff_bound=None)
+    for bound in ({"diff_bound": None}, {}):
+        with pytest.raises(WorkspaceError, match="is not added text"):
+            _promoted_check("Fee $5", diff, new, **bound)
+
+
+def test_legacy_truncated_review_is_clipped_only_at_the_byte_bound() -> None:
+    candidate = "Applications suspended\n"
+    head = "--- previous\n+++ current\n@@ -1,2 +1,2 @@\n-"
+    tail = "\n+Applications suspended"
+    # A review from an earlier version, truncated by an incomplete child.
+    _promoted_check("Applications suspended", head + "Open" + tail, candidate)
+    padding = "y" * (monitor._DEFAULT_MAX_DIFF_BYTES - len(head) - len(tail))
+    with pytest.raises(WorkspaceError, match="is not added text"):
+        _promoted_check("Applications suspended", head + padding + tail, candidate)
+
+
+def test_restored_diff_is_synced_again_when_a_retry_finds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, target_id, revision = _restore_omitted_review(tmp_path)
+    state = _state(tmp_path)
+    diff = "--- previous\n+++ current\n@@ -1 +1 @@\n-Updated 1 May\n+Updated 2 May"
+    intent = {"target_id": target_id, "revision": revision, "diff": diff}
+    directory = workspace._pending_paths(state, target_id)[0].parent
+    original = workspace._fsync_directory
+    synced: list[Path] = []
+
+    def fsync(path: Path) -> None:
+        if path == directory:
+            synced.append(path)
+            if len(synced) < 3:
+                raise OSError
+        original(path)
+
+    monkeypatch.setattr(workspace, "_fsync_directory", fsync)
+    with pytest.raises(WorkspaceError, match="cannot fsync pending directory"):
+        workspace._restore_frozen_diff(state, intent)
+    # The replacement is visible, but its rename is not yet known durable.
+    assert workspace._read_pending(state, target_id)["diff"] == diff
+    with pytest.raises(WorkspaceError, match="cannot fsync pending directory"):
+        workspace._restore_frozen_diff(state, intent)
+    workspace._restore_frozen_diff(state, intent)
+    assert len(synced) == 3
+
+
+def _two_reviews(tmp_path: Path) -> tuple[dict[str, str], str, dict[str, str]]:
+    """Return the target IDs, the run ID, and the revisions of two reviews."""
+    targets = _targets(tmp_path)
+    ids = _ids(targets)
+    run_id = _check(tmp_path, targets)
+    for target_id in ids.values():
+        _ingest(tmp_path, targets, target_id, run_id, "Limit 4\n")
+    close_run(tmp_path, run_id=run_id)
+    run_id = _check(tmp_path, targets)
+    revisions = {
+        url: str(_ingest(tmp_path, targets, target_id, run_id, "Limit 5\n")["revision"])
+        for url, target_id in ids.items()
+    }
+    return ids, run_id, revisions
+
+
+def test_unwritable_other_decision_never_withdraws_a_valid_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids, run_id, revisions = _two_reviews(tmp_path)
+    state = _state(tmp_path)
+    small = _limit_decision(ids[_A], revisions[_A], f"{_A}\n\n> Limit 5\n")
+    huge = f"{_B}\n\n> Limit 5\n" + "x" * 100_000
+    # An earlier version accepted B's oversized report; A is accepted too.
+    workspace._write_recovery_record(
+        state, workspace._decision_record(ids[_B], revisions[_B], huge, run_id)
+    )
+    monkeypatch.setattr(workspace, "_write_report", _interrupt)
+    with pytest.raises(WorkspaceError, match="interrupted"):
+        finalize(tmp_path, small)
+    monkeypatch.undo()
+    alone = workspace._render_run_report(run_id, ids[_A], str(small["report"]), None)
+    # A fits; B never fits, even without A.
+    monkeypatch.setattr(workspace, "_MAX_SNAPSHOT_BYTES", len(alone.encode()) + 50_000)
+    assert finalize(tmp_path, small)["action"] == "finalized"
+    assert "> Limit 5" in _report_text(tmp_path, run_id)
+    with pytest.raises(WorkspaceError, match="report size is invalid"):
+        finalize(tmp_path, _limit_decision(ids[_B], revisions[_B], huge))
+    assert workspace._read_recovery_record(state, ids[_B]) is None
+
+
+def test_reservation_never_spends_room_an_unwritten_replacement_frees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids, run_id, revisions = _two_reviews(tmp_path)
+    state = _state(tmp_path)
+    # A's stale section is large; its accepted correction is small and unwritten.
+    workspace._write_report(tmp_path, run_id, ids[_A], f"{_A}\n\n" + "s" * 3000)
+    stale = cast("str", workspace._report_section(tmp_path, run_id, ids[_A]))
+    correction = f"{_A}\n\n> Limit 5\n"
+    workspace._write_recovery_record(
+        state,
+        workspace._decision_record(
+            ids[_A], revisions[_A], correction, run_id, workspace._text_sha256(stale)
+        ),
+    )
+    b_report = f"{_B}\n\n> Limit 5\n" + "x" * 2000
+    merged = workspace._render_run_report(
+        run_id,
+        ids[_B],
+        b_report,
+        workspace._render_run_report(run_id, ids[_A], correction, None).encode(),
+    )
+    # The merged report fits, but writing B before A's correction would not.
+    monkeypatch.setattr(workspace, "_MAX_SNAPSHOT_BYTES", len(merged.encode()) + 100)
+    decision = _limit_decision(ids[_B], revisions[_B], b_report)
+    with pytest.raises(WorkspaceError, match="report size is invalid"):
+        finalize(tmp_path, decision)
+    assert workspace._read_recovery_record(state, ids[_B]) is None
+    snapshot = state / "snapshots" / f"{ids[_B]}.txt"
+    assert snapshot.read_text() == "Limit 4\n"
+    # Once A's correction is written, B fits.
+    assert (
+        finalize(tmp_path, _limit_decision(ids[_A], revisions[_A], correction))[
+            "action"
+        ]
+        == "finalized"
+    )
+    assert finalize(tmp_path, decision)["action"] == "finalized"
+    text = _report_text(tmp_path, run_id)
+    assert "s" * 3000 not in text
+    assert "x" * 2000 in text
+
+
+def test_retried_discard_still_names_unread_linked_documents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_id, _ = _linked_review(tmp_path, [{"url": _B, "error": "HTTP 404"}])
+    monkeypatch.setattr(workspace, "_settle_discarded_review", _interrupt)
+    with pytest.raises(WorkspaceError, match="interrupted"):
+        workspace.discard_pending(tmp_path, target_id)
+    monkeypatch.undo()
+    assert workspace.discard_pending(tmp_path, target_id)["unverified_links"] == [_B]
+
+
+def test_unresolved_other_section_is_reserved_as_kept(tmp_path: Path) -> None:
+    report = f"{_A}\n\n> Limit 5 (corrected)\n"
+    target_id, run_id, _ = _legacy_decision(tmp_path, report)
+    assert workspace._outstanding_sections(tmp_path, run_id, "other") == [
+        (target_id, report, None)
+    ]
+
+
+def test_reserved_marker_in_another_decision_reserves_no_room(
+    tmp_path: Path,
+) -> None:
+    ids, run_id, revisions = _two_reviews(tmp_path)
+    bad = f"{_B}\n\n> Limit 5\n{workspace._COVERAGE_START}"
+    workspace._write_recovery_record(
+        _state(tmp_path),
+        workspace._decision_record(ids[_B], revisions[_B], bad, run_id),
+    )
+    report = f"{_A}\n\n> Limit 5\n"
+    assert (
+        finalize(tmp_path, _limit_decision(ids[_A], revisions[_A], report))["action"]
+        == "finalized"
+    )
+
+
+def test_legacy_decision_whose_report_is_written_completes_as_is(
+    tmp_path: Path,
+) -> None:
+    # The unresolved section is exactly the accepted report: it was written.
+    target_id, run_id, _ = _legacy_decision(tmp_path, f"{_A}\n\n> Limit 5\n")
+    assert workspace.pending_reviews(tmp_path) == {"reviews": []}
+    text = _report_text(tmp_path, run_id)
+    assert text.count("> Limit 5") == 1
+    assert workspace._read_recovery_record(_state(tmp_path), target_id) is None
+
+
+def test_legacy_archive_without_a_section_completes_as_frozen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_id, run_id, _ = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    state = _state(tmp_path)
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    monkeypatch.setattr(workspace, "_complete_archive", _interrupt)
+    with pytest.raises(WorkspaceError, match="interrupted"):
+        workspace._prepare_archive(
+            tmp_path, state, target_id, f"{_A}\n\n> Limit 5\n", targets
+        )
+    monkeypatch.undo()
+    intent = cast(
+        "dict[str, object]", workspace._read_recovery_record(state, target_id)
+    )
+    del intent["replaces"]
+    workspace._write_recovery_record(state, intent)
+    assert workspace.pending_reviews(tmp_path) == {"reviews": []}
+    assert "> Limit 5" in _report_text(tmp_path, run_id)
+    assert list((tmp_path / "internal").glob("evidence/*/committed.json"))
