@@ -2458,22 +2458,26 @@ def _utf8_prefix(value: str, max_bytes: int) -> str:
 
 def _bounded_lines(
     lines: Iterable[str], *, max_diff_lines: int, max_diff_bytes: int
-) -> tuple[str, bool]:
-    """Join diff lines until the output line or byte bound is reached."""
+) -> tuple[str, str | None]:
+    """Join diff lines until the output line or byte bound is reached.
+
+    Also returns the bound that cut the listing: ``"lines"`` (every listed
+    line is whole), ``"bytes"`` (the last line may end mid-word), or ``None``.
+    """
     parts: list[str] = []
     size = 0
     for emitted_lines, line in enumerate(lines):
         if emitted_lines >= max_diff_lines:
-            return "".join(parts), True
+            return "".join(parts), "lines"
         separator = "" if not parts else "\n"
         candidate = f"{separator}{line}"
         candidate_size = len(candidate.encode("utf-8"))
         remaining = max_diff_bytes - size
         if candidate_size > remaining:
-            return "".join(parts) + _utf8_prefix(candidate, remaining), True
+            return "".join(parts) + _utf8_prefix(candidate, remaining), "bytes"
         parts.append(candidate)
         size += candidate_size
-    return "".join(parts), False
+    return "".join(parts), None
 
 
 def _split_moves(
@@ -2582,7 +2586,7 @@ def line_set_diff(
     *,
     max_diff_lines: int = _DEFAULT_MAX_DIFF_LINES,
     max_diff_bytes: int = _DEFAULT_MAX_DIFF_BYTES,
-) -> str:
+) -> tuple[str, str | None]:
     """Render a bounded diff whose changes are found without a full alignment.
 
     Lines changed in position are those between two in-order unique anchors
@@ -2593,7 +2597,8 @@ def line_set_diff(
     or removed; they are listed without positions, removed and added lines
     alternating, so a bound reached early still keeps both sides of a large
     replacement. A reordering confined to repeated lines between two anchors
-    is marked but not listed.
+    is marked but not listed. Returns the diff and the output bound that cut
+    it (see :func:`_bounded_lines`).
     """
     previous_changed, current_changed = _changed_positions(
         current_lines, previous_lines
@@ -2631,12 +2636,11 @@ def line_set_diff(
                 f"@@ {MOVED_TO_DIFF_NOTICE} @@",
                 *_listing(current_lines, moved_to, "+"),
             ]
-    rendered, _ = _bounded_lines(
+    return _bounded_lines(
         ["--- previous", "+++ current", *body],
         max_diff_lines=max_diff_lines,
         max_diff_bytes=max_diff_bytes,
     )
-    return rendered
 
 
 def _shift_hunk_header(line: str, offset: int) -> str:
@@ -2656,13 +2660,15 @@ def _bounded_diff(
     *,
     max_diff_lines: int,
     max_diff_bytes: int,
-) -> tuple[str, bool]:
+) -> tuple[str, bool, str | None]:
     """Render a unified diff under output and pre-computation complexity bounds.
 
     Lines shared at the start and end are trimmed (keeping diff context)
     before the complexity bound applies, so a localized change on a long page
     still gets an exact diff. Beyond the bound, the changed lines are listed
-    without positions and the diff is marked truncated.
+    without positions and the diff is marked truncated. Also returns the
+    output bound that cut the listing, if any (see :func:`_bounded_lines`):
+    a line-set listing is complete unless one did.
     """
     previous_lines = previous.splitlines()
     current_lines = current.splitlines()
@@ -2681,14 +2687,14 @@ def _bounded_diff(
     previous_middle = previous_lines[start : len(previous_lines) - trimmed_end]
     current_middle = current_lines[start : len(current_lines) - trimmed_end]
     if len(previous_middle) * len(current_middle) > _DEFAULT_MAX_DIFF_COMPLEXITY:
-        rendered = line_set_diff(
+        rendered, bound = line_set_diff(
             current_middle,
             previous_middle,
             max_diff_lines=max_diff_lines,
             max_diff_bytes=max_diff_bytes,
         )
-        return rendered, True
-    return _bounded_lines(
+        return rendered, True, bound
+    rendered, bound = _bounded_lines(
         (
             _shift_hunk_header(line, start)
             for line in unified_diff(
@@ -2703,6 +2709,7 @@ def _bounded_diff(
         max_diff_lines=max_diff_lines,
         max_diff_bytes=max_diff_bytes,
     )
+    return rendered, bound is not None, bound
 
 
 def _strip_navigation_labels(text: str) -> str:
@@ -2804,7 +2811,7 @@ def compare_text(
             **({"baseline_upgrade": True} if label_upgrade else {}),
         }
 
-    bounded, truncated = _bounded_diff(
+    bounded, truncated, bound = _bounded_diff(
         comparison_current,
         comparison_previous,
         max_diff_lines=max_diff_lines,
@@ -2816,6 +2823,7 @@ def compare_text(
         "previous_sha256": previous_hash,
         "diff": bounded,
         "diff_truncated": truncated,
+        "diff_bound": bound,
     }
 
 

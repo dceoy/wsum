@@ -469,13 +469,15 @@ def test_finalize_report_failure_can_be_retried(
     write_report = workspace._write_report
     write_attempts = 0
 
-    def fail_once(root: Path, run_id: str, target_id: str, report: str) -> Path:
+    def fail_once(
+        root: Path, run_id: str, target_id: str, report: str, replaces: str | None
+    ) -> Path:
         nonlocal write_attempts
         write_attempts += 1
         if write_attempts == 1:
             message = "cannot write report"
             raise WorkspaceError(message)
-        return write_report(root, run_id, target_id, report)
+        return write_report(root, run_id, target_id, report, replaces)
 
     monkeypatch.setattr(workspace, "_write_report", fail_once)
     decision = {
@@ -2150,7 +2152,11 @@ def test_write_report_replaces_existing_target_section(tmp_path: Path) -> None:
         tmp_path, _RUN_ID, "example", "## Example\n\nOld report.\n"
     )
 
-    workspace._write_report(tmp_path, _RUN_ID, "example", "## Example\n\nNew report.\n")  # pyright: ignore[reportPrivateUsage]
+    # A section is replaced only when it is the one named as stale.
+    stale = workspace._text_sha256("## Example\n\nOld report.")  # pyright: ignore[reportPrivateUsage]
+    workspace._write_report(  # pyright: ignore[reportPrivateUsage]
+        tmp_path, _RUN_ID, "example", "## Example\n\nNew report.\n", stale
+    )
 
     content = destination.read_text()
     assert "Old report." not in content
