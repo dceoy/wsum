@@ -1177,18 +1177,18 @@ def test_check_reuses_pending_target_and_fetches_other_targets(
 
 
 @pytest.mark.parametrize(
-    ("targets_csv", "expected_action", "expected_monitor_calls"),
+    ("targets_csv", "expected_actions", "expected_monitor_calls"),
     [
-        ("Example,https://example.com/,pricing,false\n", "skipped", 0),
-        ("Other,https://example.org/,,true\n", "unchanged", 1),
+        ("Example,https://example.com/,pricing,false\n", ["review", "skipped"], 0),
+        ("Other,https://example.org/,,true\n", ["review", "unchanged"], 1),
     ],
     ids=["disabled", "removed"],
 )
-def test_check_discards_stale_pending_target(
+def test_check_keeps_inactive_target_review_until_discarded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     targets_csv: str,
-    expected_action: str,
+    expected_actions: list[str],
     expected_monitor_calls: int,
 ) -> None:
     _write_targets(tmp_path / "targets.csv", targets_csv)
@@ -1214,7 +1214,13 @@ def test_check_discards_stale_pending_target(
     outcomes = cast("list[dict[str, object]]", result["targets"])
 
     assert calls == expected_monitor_calls
-    assert [str(item["action"]) for item in outcomes] == [expected_action]
+    assert [str(item["action"]) for item in outcomes] == expected_actions
+    # The review may hold the only copy of a transient change: it is kept
+    # and flagged until the caller discards it explicitly.
+    assert outcomes[0]["target_inactive"] is True
+    assert metadata.exists()
+    assert candidate.exists()
+    assert workspace.discard_pending(tmp_path, "example")["action"] == "discarded"
     assert not metadata.exists()
     assert not candidate.exists()
     assert snapshot.read_text(encoding="utf-8") == "old\n"
@@ -5670,7 +5676,7 @@ def test_metadata_changes_replace_context_without_rewriting_transaction(
     ],
     ids=["removed", "all-disabled"],
 )
-def test_valid_inactive_configuration_has_no_interests_and_check_discards(
+def test_valid_inactive_configuration_has_no_interests_and_check_keeps_it(
     tmp_path: Path, rows: str
 ) -> None:
     target_id, metadata, candidate, snapshot = _create_interest_review(tmp_path)
@@ -5683,7 +5689,12 @@ def test_valid_inactive_configuration_has_no_interests_and_check_discards(
     )[0]
     assert review["interests"] == []
     assert metadata.exists()
-    check(tmp_path, tmp_path / "targets.csv")
+    retained = cast(
+        "list[dict[str, object]]", check(tmp_path, tmp_path / "targets.csv")["targets"]
+    )
+    assert retained[0]["target_inactive"] is True
+    assert metadata.exists()
+    workspace.discard_pending(tmp_path, target_id)
     assert not metadata.exists()
     assert not candidate.exists()
     assert snapshot.read_bytes() == b"old\n"
@@ -6005,7 +6016,7 @@ def test_check_reconciliation_uses_one_configuration_snapshot(
             "list[dict[str, object]]",
             check(tmp_path, tmp_path / "targets.csv")["targets"],
         )[0]["action"]
-        == "skipped"
+        == "review"
     )
     assert calls == 1
 

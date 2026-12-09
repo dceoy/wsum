@@ -2476,21 +2476,20 @@ def _bounded_lines(
     return "".join(parts), False
 
 
-def _split_line_set(
-    lines: Sequence[str], others: Sequence[str]
-) -> tuple[list[str], list[str]]:
-    """Split ``lines`` into (only here, shared) by multiset difference."""
-    counts = Counter(lines)
-    counts.subtract(others)
-    only: list[str] = []
-    shared: list[str] = []
-    for line in lines:
-        if counts[line] > 0:
-            counts[line] -= 1
-            only.append(line)
+def _split_moves(
+    lines: Sequence[str], indexes: Sequence[int], others: Iterable[str]
+) -> tuple[list[int], list[int]]:
+    """Split changed ``indexes`` into (only here, also changed on the other side)."""
+    counts = Counter(others)
+    only: list[int] = []
+    moved: list[int] = []
+    for index in indexes:
+        if counts[lines[index]] > 0:
+            counts[lines[index]] -= 1
+            moved.append(index)
         else:
-            shared.append(line)
-    return only, shared
+            only.append(index)
+    return only, moved
 
 
 def _in_order_anchors(pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -2527,19 +2526,19 @@ def _gap_surplus(lines: Sequence[str], gap: range, others: Iterable[str]) -> lis
     return surplus
 
 
-def _moved_lines(current: Sequence[str], previous: Sequence[str]) -> list[str]:
-    """List the shared lines that moved, at their previous then new positions.
+def _changed_positions(
+    current: Sequence[str], previous: Sequence[str]
+) -> tuple[list[int], list[int]]:
+    """Return the (previous, current) indexes of lines changed in position.
 
     Only lines that occur once in each version anchor the order (as in a
     patience diff), so a repeated line such as "Add to cart" never drags
-    unchanged lines into the listing. The longest run of anchors kept in
-    order is unchanged; between two kept anchors, the lines one version has
-    and the other lacks moved. Moving one block thus lists only that block,
-    never the lines it shifted. A reordering confined to repeated lines
-    between two anchors is marked but not listed. This costs O(n log n).
+    unchanged lines along. The longest run of anchors kept in order is
+    unchanged; between two kept anchors, the lines one version has and the
+    other lacks changed. A copy of a repeated line that stayed between the
+    same anchors is therefore never mistaken for the one added or removed
+    elsewhere. This costs O(n log n).
     """
-    if list(current) == list(previous):
-        return []
     previous_counts, current_counts = Counter(previous), Counter(current)
     current_unique = {
         line: index for index, line in enumerate(current) if current_counts[line] == 1
@@ -2549,38 +2548,32 @@ def _moved_lines(current: Sequence[str], previous: Sequence[str]) -> list[str]:
         for index, line in enumerate(previous)
         if previous_counts[line] == 1 and line in current_unique
     ])
-    moved_from: list[int] = []
-    moved_to: list[int] = []
+    changed_previous: list[int] = []
+    changed_current: list[int] = []
     bounds = [(-1, -1), *kept, (len(previous), len(current))]
     for (previous_start, current_start), (previous_end, current_end) in pairwise(
         bounds
     ):
         previous_gap = range(previous_start + 1, previous_end)
         current_gap = range(current_start + 1, current_end)
-        moved_from += _gap_surplus(
+        changed_previous += _gap_surplus(
             previous, previous_gap, (current[index] for index in current_gap)
         )
-        moved_to += _gap_surplus(
+        changed_current += _gap_surplus(
             current, current_gap, (previous[index] for index in previous_gap)
         )
+    return changed_previous, changed_current
 
-    def listing(lines: Sequence[str], indexes: list[int], sign: str) -> list[str]:
-        body: list[str] = []
-        listed = set(indexes)
-        for line_index in indexes:
-            if line_index > 0 and line_index - 1 not in listed:
-                body.append(f" {lines[line_index - 1]}")
-            body.append(f"{sign}{lines[line_index]}")
-        return body
 
-    if not moved_from:
-        return [f"@@ {REORDER_DIFF_NOTICE} @@"]
-    return [
-        f"@@ {REORDER_DIFF_NOTICE} @@",
-        *listing(previous, moved_from, "-"),
-        f"@@ {MOVED_TO_DIFF_NOTICE} @@",
-        *listing(current, moved_to, "+"),
-    ]
+def _listing(lines: Sequence[str], indexes: Sequence[int], sign: str) -> list[str]:
+    """List lines by position, each run after one line of context."""
+    body: list[str] = []
+    listed = set(indexes)
+    for line_index in indexes:
+        if line_index > 0 and line_index - 1 not in listed:
+            body.append(f" {lines[line_index - 1]}")
+        body.append(f"{sign}{lines[line_index]}")
+    return body
 
 
 def line_set_diff(
@@ -2590,26 +2583,54 @@ def line_set_diff(
     max_diff_lines: int = _DEFAULT_MAX_DIFF_LINES,
     max_diff_bytes: int = _DEFAULT_MAX_DIFF_BYTES,
 ) -> str:
-    """Render the line-set difference as a bounded, position-free diff.
+    """Render a bounded diff whose changes are found without a full alignment.
 
-    Removed and added lines alternate, so a bound reached early still keeps
-    both sides of a large replacement. Lines both versions share but in
-    another order (a swapped price) have no line-set difference; the lines
-    that moved are listed at their previous and then their new positions in
-    separate sections, so the change stays visible even alongside added or
-    removed lines, and lines a move merely shifted are not listed.
+    Lines changed in position are those between two in-order unique anchors
+    that the other version lacks there. A changed line the other version also
+    changed elsewhere moved (a swapped price): moves are listed at their
+    previous and then their new positions in separate sections, so lines a
+    move merely shifted are not listed. The remaining changed lines were added
+    or removed; they are listed without positions, removed and added lines
+    alternating, so a bound reached early still keeps both sides of a large
+    replacement. A reordering confined to repeated lines between two anchors
+    is marked but not listed.
     """
-    added, current_shared = _split_line_set(current_lines, previous_lines)
-    removed, previous_shared = _split_line_set(previous_lines, current_lines)
+    previous_changed, current_changed = _changed_positions(
+        current_lines, previous_lines
+    )
+    removed, moved_from = _split_moves(
+        previous_lines,
+        previous_changed,
+        (current_lines[index] for index in current_changed),
+    )
+    added, moved_to = _split_moves(
+        current_lines,
+        current_changed,
+        (previous_lines[index] for index in previous_changed),
+    )
     body: list[str] = []
     if added or removed:
         body.append(f"@@ {LINE_SET_DIFF_NOTICE} @@")
         for index in range(max(len(added), len(removed))):
             if index < len(removed):
-                body.append(f"-{removed[index]}")
+                body.append(f"-{previous_lines[removed[index]]}")
             if index < len(added):
-                body.append(f"+{added[index]}")
-    body.extend(_moved_lines(current_shared, previous_shared))
+                body.append(f"+{current_lines[added[index]]}")
+    dropped_previous, dropped_current = set(removed), set(added)
+    if [
+        line
+        for index, line in enumerate(previous_lines)
+        if index not in dropped_previous
+    ] != [
+        line for index, line in enumerate(current_lines) if index not in dropped_current
+    ]:
+        body.append(f"@@ {REORDER_DIFF_NOTICE} @@")
+        if moved_from:
+            body += [
+                *_listing(previous_lines, moved_from, "-"),
+                f"@@ {MOVED_TO_DIFF_NOTICE} @@",
+                *_listing(current_lines, moved_to, "+"),
+            ]
     rendered, _ = _bounded_lines(
         ["--- previous", "+++ current", *body],
         max_diff_lines=max_diff_lines,

@@ -448,7 +448,8 @@ def test_retry_does_not_touch_newer_pending_revision(tmp_path: Path) -> None:
             "diff": "+newer",
             "diff_truncated": False,
         },
-        _RUN_ID,
+        # A run that reported the change accepts no later revision of it.
+        "20261002T000000Z-deadbeef",
         candidate_data=b"newer\n",
     )
 

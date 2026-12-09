@@ -1332,17 +1332,44 @@ def test_unreadable_child_review_is_kept_or_reported_as_discarded(
     outcomes = cast("list[dict[str, object]]", later["targets"])
     assert [item["action"] for item in outcomes] == ["review"]
     assert close_run(tmp_path, run_id=run_id)["action"] == "run_incomplete"
-    # Discarding drops the only captured copy undecided: coverage says so.
-    workspace.discard_pending(tmp_path, target_id)
+    # Discarding drops the only captured copy undecided: the result and the
+    # run's coverage both name the unread document.
+    discarded = workspace.discard_pending(tmp_path, target_id)
+    assert discarded["unverified_links"] == [_B]
     closed = close_run(tmp_path, run_id=run_id)
     assert closed["not_observed"] == [
         {
             "target_id": target_id,
             "name": "Alpha",
             "action": "discarded",
-            "reason": "the review was discarded undecided; its change was not reported",
+            "reason": (
+                "the review was discarded undecided; its change was not "
+                f"reported; unread linked documents: {_B}"
+            ),
         }
     ]
+
+
+def test_disabled_target_review_and_its_run_coverage_reach_the_caller(
+    tmp_path: Path,
+) -> None:
+    target_id, _ = _linked_review(tmp_path, [{"url": _B, "error": "HTTP 404"}])
+    run_id = str(workspace._read_pending(_state(tmp_path), target_id)["run_id"])
+    disabled = _targets(tmp_path, f"Alpha,{_A},false\n")
+    # Disabling the target never drops the candidate implicitly.
+    kept = check(tmp_path, disabled, agent_fetch=True)
+    review = cast("list[dict[str, object]]", kept["targets"])[0]
+    assert review["action"] == "review"
+    assert review["target_inactive"] is True
+    assert "closed_runs" not in kept
+    assert workspace.discard_pending(tmp_path, target_id)["unverified_links"] == [_B]
+    # The next check closes the run without a report and returns its coverage.
+    later = check(tmp_path, disabled, agent_fetch=True)
+    closed = cast("list[dict[str, object]]", later["closed_runs"])
+    assert [item["run_id"] for item in closed] == [run_id]
+    assert closed[0]["report_path"] is None
+    not_observed = cast("list[dict[str, object]]", closed[0]["not_observed"])
+    assert _B in str(not_observed[0]["reason"])
 
 
 def test_failed_child_needs_its_own_acknowledgement(tmp_path: Path) -> None:
@@ -1625,7 +1652,14 @@ def test_report_and_linked_text_never_match_inside_a_longer_number() -> None:
         "url": _A,
         "diff": "",
         "link_review": {
-            "documents": [{"url": _B, "text": "Fee $50", "fidelity": "verbatim"}]
+            "documents": [
+                {
+                    "url": _B,
+                    "text": "Fee $50",
+                    "fidelity": "verbatim",
+                    "truncated": False,
+                }
+            ]
         },
     }
     with pytest.raises(WorkspaceError, match="is not added text"):
@@ -1828,6 +1862,20 @@ def test_moved_baseline_withdraws_an_accepted_decision(
     assert workspace.discard_pending(tmp_path, target_id)["action"] == "discarded"
 
 
+def test_discard_withdraws_an_accepted_decision_whose_baseline_moved(
+    tmp_path: Path,
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    state = _state(tmp_path)
+    workspace._write_recovery_record(
+        state,
+        workspace._decision_record(target_id, revision, f"{_A}\n\n> Limit 5\n", run_id),
+    )
+    (state / "snapshots" / f"{target_id}.txt").write_text("Limit 6\n")
+    assert workspace.discard_pending(tmp_path, target_id)["action"] == "discarded"
+    assert not (tmp_path / "output" / "report" / f"{run_id}.md").exists()
+
+
 @pytest.mark.parametrize("resolve", ["finalize", "discard"])
 def test_section_an_earlier_version_left_unpromoted_is_retracted(
     tmp_path: Path, resolve: str
@@ -1904,7 +1952,7 @@ def test_accepted_decision_record_is_validated(tmp_path: Path) -> None:
         workspace._complete_decision(tmp_path, state, other)
 
 
-def test_promoted_omitted_review_is_verified_against_the_candidate(
+def test_promoted_omitted_review_admits_no_unverifiable_evidence(
     tmp_path: Path,
 ) -> None:
     _, target_id, revision = _restore_omitted_review(tmp_path)
@@ -1919,13 +1967,20 @@ def test_promoted_omitted_review_is_verified_against_the_candidate(
         "report": f"{_A}\n\n> Updated 2 May\n\n> Removed: Updated 1 May\n",
         "evidence": ["Updated 2 May", "Removed: Updated 1 May"],
     }
-    for excerpt, side in (
-        ("Updated 3 May", "added"),
-        ("Removed: Limit is 5", "removed"),
+    # Neither version's change survives: a phrase absent from the candidate
+    # need never have been on the page, and one present may be unchanged.
+    for excerpt in (
+        "Updated 2 May",
+        "Removed: Updated 1 May",
+        "Removed: Fee waived for life",
+        "Limit is 5",
     ):
-        with pytest.raises(WorkspaceError, match=f"is not {side} text"):
-            finalize(tmp_path, {**decision, "evidence": [excerpt]})
-    assert finalize(tmp_path, decision)["action"] == "finalized"
+        with pytest.raises(WorkspaceError, match="cannot be verified"):
+            finalize(
+                tmp_path,
+                {**decision, "report": f"{_A}\n\n> {excerpt}\n", "evidence": [excerpt]},
+            )
+    assert workspace.pending_reviews(tmp_path)["reviews"]
 
 
 def test_promoted_review_keeps_unchanged_text_out_of_evidence(
@@ -2043,3 +2098,262 @@ def test_numbered_text_scheme_baseline_upgrades_without_a_review(
         assert "+Body 2" in diff
         changed = [line for line in diff.splitlines() if line[:1] in {"+", "-"}]
         assert not [line for line in changed if "[a:href" in line]
+
+
+# --- Review 6246586450 follow-ups ---
+
+
+def _dated_page(rows: list[str], first: str, last: str) -> str:
+    return "\n".join([f"Updated {first}", *rows, f"Reviewed {last}"]) + "\n"
+
+
+def test_added_copy_of_an_unmoved_line_is_not_a_removal() -> None:
+    rows = [f"row {index}" for index in range(3000)]
+    old_rows = [*rows[:5], "Fee $5", *rows[5:]]
+    new_rows = [*old_rows[:-5], "Fee $5", *old_rows[-5:]]
+    old = _dated_page(old_rows, "May", "May")
+    new = _dated_page(new_rows, "June", "June")
+    diff = str(monitor.compare_text(new, old, max_diff_lines=50)["diff"])
+    assert monitor.LINE_SET_DIFF_NOTICE in diff
+    assert "+Fee $5" in diff
+    # The existing copy never moved, so no reorder is invented.
+    assert monitor.REORDER_DIFF_NOTICE not in diff
+    assert "-Fee $5" not in diff
+    _evidence(["Fee $5", "Updated June"], new, old, diff)
+    with pytest.raises(WorkspaceError, match="is not removed text"):
+        _evidence(["Removed: Fee $5"], new, old, diff)
+
+
+def test_lines_listed_together_never_form_an_unseen_sentence() -> None:
+    rows = [f"row {index}" for index in range(5000)]
+    old = "\n".join(rows) + "\n"
+    new = "\n".join([*rows[:10], "Fee", *rows[10:4990], "$50", *rows[4990:]]) + "\n"
+    diff = str(monitor.compare_text(new, old, max_diff_lines=50)["diff"])
+    assert f"@@ {monitor.LINE_SET_DIFF_NOTICE} @@\n+Fee\n+$50" in diff
+    _evidence(["Fee", "$50"], new, old, diff)
+    with pytest.raises(WorkspaceError, match="is not added text"):
+        _evidence(["Fee $50"], new, old, diff)
+    # A promoted review checks the same contiguity against its candidate.
+    with pytest.raises(WorkspaceError, match="is not added text"):
+        workspace._check_report_evidence(
+            {"url": _A, "diff": diff},
+            f"{_A}\n\n> Fee $50\n",
+            ["Fee $50"],
+            candidate=new.encode(),
+            baseline=new.encode(),
+            promoted=True,
+        )
+
+
+def test_promoted_bounded_diff_cannot_remove_text_still_present() -> None:
+    # The bound ended after the removal, before its replacement.
+    diff = "--- previous\n+++ current\n@@ -1 +1 @@\n-Limit is 5; reviewed May"
+    candidate = b"Limit is 5; reviewed June\n"
+
+    def check_excerpt(excerpt: str) -> None:
+        workspace._check_report_evidence(
+            {"url": _A, "diff": diff},
+            f"{_A}\n\n> {excerpt}\n",
+            [excerpt],
+            candidate=candidate,
+            baseline=candidate,
+            promoted=True,
+        )
+
+    check_excerpt("Removed: reviewed May")
+    with pytest.raises(WorkspaceError, match="is not removed text"):
+        check_excerpt("Removed: Limit is 5")
+
+
+def test_truncated_linked_text_never_ends_inside_a_clipped_number() -> None:
+    def pending(text: str, *, truncated: bool) -> dict[str, object]:
+        document = {"url": _B, "text": text, "fidelity": "verbatim"}
+        document["truncated"] = truncated  # type: ignore[assignment]
+        return {"url": _A, "diff": "", "link_review": {"documents": [document]}}
+
+    def check_excerpt(document: dict[str, object], excerpt: str) -> None:
+        workspace._check_report_evidence(
+            document,
+            f"{_A}\n\n> {excerpt}\n",
+            [excerpt],
+            candidate=b"Body\n",
+            baseline=b"Body\n",
+        )
+
+    # The child said "Fee $50" but was clipped between the 5 and the 0.
+    with pytest.raises(WorkspaceError, match="is not added text"):
+        check_excerpt(pending("Plan A Fee $5", truncated=True), "Fee $5")
+    check_excerpt(pending("Plan A Fee $5", truncated=True), "Plan A")
+    check_excerpt(pending("Plan A Fee $5", truncated=False), "Fee $5")
+
+
+@pytest.mark.parametrize("problem", ["marker", "size"])
+def test_unrenderable_report_is_rejected_before_the_decision_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    report = f"{_A}\n\n> Limit 5\n"
+    bad = report + f"\n{workspace._COVERAGE_START}\n"
+    if problem == "size":
+        # The section fits, but the aggregate run report would not.
+        workspace._write_report(tmp_path, run_id, "other", "x" * 5000)
+        size = len(_report_text(tmp_path, run_id).encode())
+        monkeypatch.setattr(workspace, "_MAX_SNAPSHOT_BYTES", size + 50)
+        bad = report
+    decision = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": True,
+        "report": bad,
+        "evidence": ["Limit 5"],
+    }
+    with pytest.raises(WorkspaceError, match=r"reserved marker|report size"):
+        finalize(tmp_path, decision)
+    assert workspace._read_recovery_record(_state(tmp_path), target_id) is None
+    snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
+    assert snapshot.read_text() == "Limit 4\n"
+    monkeypatch.undo()
+    if problem == "size":
+        workspace._remove_report_section(tmp_path, run_id, "other")
+    corrected = {**decision, "report": report}
+    assert finalize(tmp_path, corrected)["action"] == "finalized"
+    assert "> Limit 5" in _report_text(tmp_path, run_id)
+
+
+def test_unrenderable_accepted_decision_is_withdrawn_not_blocking(
+    tmp_path: Path,
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    state = _state(tmp_path)
+    # An earlier version accepted this decision before rendering it.
+    bad = f"{_A}\n\n> Limit 5\n\n<!-- wsum:coverage:start -->\n"
+    workspace._write_recovery_record(
+        state, workspace._decision_record(target_id, revision, bad, run_id)
+    )
+    # Reads (and check) withdraw it instead of failing on every invocation.
+    reviews = cast(
+        "list[dict[str, object]]", workspace.pending_reviews(tmp_path)["reviews"]
+    )
+    assert [review["revision"] for review in reviews] == [revision]
+    assert workspace._read_recovery_record(state, target_id) is None
+    workspace._write_recovery_record(
+        state, workspace._decision_record(target_id, revision, bad, run_id)
+    )
+    retry = {
+        "target_id": target_id,
+        "revision": revision,
+        "material": True,
+        "report": bad,
+        "evidence": ["Limit 5"],
+    }
+    with pytest.raises(WorkspaceError, match="withdrawn"):
+        finalize(tmp_path, retry)
+    corrected = {**retry, "report": f"{_A}\n\n> Limit 5\n"}
+    assert finalize(tmp_path, corrected)["action"] == "finalized"
+    # A withdrawn decision does not block an explicit discard either.
+    (tmp_path / "other").mkdir()
+    target_id, run_id, revision = _limit_review(
+        tmp_path / "other", "Limit 4\n", "Limit 5\n"
+    )
+    other_state = _state(tmp_path / "other")
+    workspace._write_recovery_record(
+        other_state, workspace._decision_record(target_id, revision, bad, run_id)
+    )
+    discarded = workspace.discard_pending(tmp_path / "other", target_id)
+    assert discarded["action"] == "discarded"
+
+
+def test_later_revision_cannot_replace_a_reported_change_in_its_run(
+    tmp_path: Path,
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+    report = f"{_A}\n\n> Limit 5\n"
+    finalize(
+        tmp_path,
+        {
+            "target_id": target_id,
+            "revision": revision,
+            "material": True,
+            "report": report,
+            "evidence": ["Limit 5"],
+        },
+    )
+    with pytest.raises(WorkspaceError, match="reported change in this run"):
+        _ingest(tmp_path, targets, target_id, run_id, "Limit 5 now\n")
+    assert not workspace.pending_reviews(tmp_path)["reviews"]
+    # An unchanged observation is still accepted, and the section stays.
+    assert _ingest(tmp_path, targets, target_id, run_id, "Limit 5\n")["action"] == (
+        "unchanged"
+    )
+    assert "> Limit 5" in _report_text(tmp_path, run_id)
+    newer = _check(tmp_path, targets)
+    assert _ingest(tmp_path, targets, target_id, newer, "Limit 6\n")["action"] == (
+        "review"
+    )
+
+
+def test_discard_keeping_a_reported_section_keeps_its_coverage(
+    tmp_path: Path,
+) -> None:
+    target_id, run_id, _ = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    workspace._write_report(tmp_path, run_id, target_id, f"{_A}\n\n> Limit 5\n")
+    (_state(tmp_path) / "snapshots" / f"{target_id}.txt").write_text("Limit 5\n")
+    workspace.discard_pending(tmp_path, target_id)
+    closed = close_run(tmp_path, run_id=run_id)
+    assert closed["not_observed"] == []
+    assert "> Limit 5" in _report_text(tmp_path, run_id)
+
+
+def test_promoted_unreported_discard_is_reported_as_discarded(
+    tmp_path: Path,
+) -> None:
+    target_id, run_id, _ = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    (_state(tmp_path) / "snapshots" / f"{target_id}.txt").write_text("Limit 5\n")
+    workspace.discard_pending(tmp_path, target_id)
+    outcome = cast("dict[str, object]", _outcomes(tmp_path, run_id)[target_id])
+    assert outcome["action"] == "discarded"
+
+
+def test_interrupted_discard_completes_and_cannot_be_finalized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    monkeypatch.setattr(workspace, "_settle_discarded_review", _interrupt)
+    with pytest.raises(WorkspaceError, match="interrupted"):
+        workspace.discard_pending(tmp_path, target_id)
+    monkeypatch.undo()
+    decision = {"target_id": target_id, "revision": revision, "material": False}
+    with pytest.raises(WorkspaceError, match="no valid pending decision"):
+        finalize(tmp_path, decision)
+    outcome = cast("dict[str, object]", _outcomes(tmp_path, run_id)[target_id])
+    assert outcome["action"] == "discarded"
+    snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
+    assert snapshot.read_text() == "Limit 4\n"
+
+
+@pytest.mark.parametrize("resolve", ["finalize", "discard"])
+def test_retracting_the_last_section_leaves_no_report(
+    tmp_path: Path, resolve: str
+) -> None:
+    target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    # An earlier version wrote the only section, then stopped before promoting.
+    workspace._write_report(tmp_path, run_id, target_id, f"{_A}\n\n> Limit 5\n")
+    if resolve == "finalize":
+        decision = {"target_id": target_id, "revision": revision, "material": False}
+        assert finalize(tmp_path, decision)["action"] == "finalized"
+    else:
+        workspace.discard_pending(tmp_path, target_id)
+    assert not (tmp_path / "output" / "report" / f"{run_id}.md").exists()
+    closed = close_run(tmp_path, run_id=run_id)
+    assert closed["report_path"] is None
+
+
+def test_report_removal_failure_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = "20260101T000000Z-" + "a" * 8
+    workspace._write_report(tmp_path, run_id, "alpha", "Only section")
+    monkeypatch.setattr(Path, "unlink", _fail)
+    with pytest.raises(WorkspaceError, match="cannot remove report"):
+        workspace._remove_report_section(tmp_path, run_id, "alpha")
