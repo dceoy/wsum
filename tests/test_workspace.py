@@ -3519,7 +3519,7 @@ def test_report_write_validates_and_persists_atomically(
         else:
             calls = 0
 
-            def mismatch(_path: Path, _description: str) -> bytes:
+            def mismatch(*_args: object) -> bytes:
                 nonlocal calls
                 calls += 1
                 return b"bad"
