@@ -7,6 +7,7 @@ import base64
 import csv
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import sys
 import tempfile
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic, time_ns
@@ -105,15 +107,15 @@ _NAVIGATION_HASH_RE = re.compile(
 _PENDING_FIELDS = _PENDING_BASE_FIELDS | _PENDING_TEXT_FIELDS | {"interests"}
 # ``diff_bound`` records which output bound cut the retained diff; reviews
 # from earlier versions lack it, so their retained diff counts as possibly cut.
+# ``settled_section`` records a person's keep/retract choice for one exact run
+# section an earlier version left without an owner.
+_PENDING_OPTIONAL_FIELDS = ("diff_bound", "link_review", "settled_section")
 _PENDING_FIELD_SETS = tuple(
-    frozenset(_PENDING_FIELDS | extra)
-    for extra in (
-        frozenset[str](),
-        frozenset({"link_review"}),
-        frozenset({"diff_bound"}),
-        frozenset({"diff_bound", "link_review"}),
-    )
+    frozenset(_PENDING_FIELDS | set(extra))
+    for size in range(len(_PENDING_OPTIONAL_FIELDS) + 1)
+    for extra in itertools.combinations(_PENDING_OPTIONAL_FIELDS, size)
 )
+_SECTION_CHOICES = ("keep", "retract")
 _DIFF_BOUNDS = (None, "lines", "bytes")
 _TARGET_ID_PART_RE = re.compile(r"[^a-z0-9]+")
 _TARGET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -171,6 +173,10 @@ class WorkspaceError(RuntimeError):
 
 class _UnrenderableReportError(WorkspaceError):
     """A report section that its content alone keeps from ever being stored."""
+
+
+class _DeferredReportError(WorkspaceError):
+    """A report that fits only once other accepted decisions free room."""
 
 
 class _UnresolvedSectionError(WorkspaceError):
@@ -1415,13 +1421,14 @@ def _promote_snapshot(
 
 def _outstanding_sections(
     workspace: Path, run_id: str, target_id: str
-) -> list[tuple[str, str, str | None]]:
+) -> list[tuple[str, str | None, str | None]]:
     """Return other targets' accepted, unwritten reports for a run.
 
     Each is ``(target_id, report, replaces)``; an archive whose receipt is
-    durable has already written its section.
+    durable has already written its section. A non-material decision is
+    listed only when it retracts a section (``report`` is ``None``).
     """
-    outstanding: list[tuple[str, str, str | None]] = []
+    outstanding: list[tuple[str, str | None, str | None]] = []
     if (
         _optional_lstat(workspace / _INTERNAL_DIR / _STATE_DIR, "workspace state")
         is None
@@ -1434,14 +1441,10 @@ def _outstanding_sections(
         record = _read_recovery_record(state, other)
         if record is None or record["kind"] not in {"decided", "archive"}:
             continue
-        report = record["report"]
-        if (
-            record["run_id"] != run_id
-            or not isinstance(report, str)
-            or (
-                record["kind"] == "archive"
-                and _read_receipt(workspace, str(record["ingestion_id"])) is not None
-            )
+        report = cast("str | None", record["report"])
+        if record["run_id"] != run_id or (
+            record["kind"] == "archive"
+            and _read_receipt(workspace, str(record["ingestion_id"])) is not None
         ):
             continue
         try:
@@ -1449,8 +1452,58 @@ def _outstanding_sections(
         except _UnresolvedSectionError:
             # Either choice may still be made; keeping the section needs more.
             replaces = None
-        outstanding.append((other, report, replaces))
+        if report is not None or replaces is not None:
+            outstanding.append((other, report, replaces))
     return outstanding
+
+
+def _without_section(report: bytes, target_id: str) -> bytes:
+    """Return a run report's bytes with one target's managed section removed."""
+    text = report.decode("utf-8")
+    start = text.find(f"<!-- wsum:target {target_id}:start -->")
+    if start < 0:
+        return report
+    end_marker = f"<!-- wsum:target {target_id}:end -->"
+    end = text.find(end_marker, start)
+    if end < 0:
+        raise WorkspaceError("report contains invalid managed section")
+    return (text[:start].rstrip() + text[end + len(end_marker) :]).encode("utf-8")
+
+
+def _shrunk_report(
+    run_id: str,
+    existing: bytes | None,
+    outstanding: Sequence[tuple[str, str | None, str | None]],
+) -> tuple[bytes | None, list[tuple[str, str]], list[str]]:
+    """Return the run report once the accepted decisions shrinking it are written.
+
+    Also returns each outstanding material section as it will be merged, and
+    the targets whose decisions shrink the report: a smaller replacement of a
+    section, or a non-material retraction of one.
+    """
+    shrunk = existing
+    merged: list[tuple[str, str]] = []
+    shrinking: list[str] = []
+    for other, other_report, other_replaces in outstanding:
+        current = None if existing is None else _section_in(existing, other)
+        if other_report is None:
+            if current is not None and other_replaces == _text_sha256(current):
+                shrunk = _without_section(cast("bytes", shrunk), other)
+                shrinking.append(other)
+            continue
+        section = _merged_section(current, other_report, other_replaces)
+        merged.append((other, section))
+        if current is None or len(section.encode("utf-8")) >= len(
+            current.encode("utf-8")
+        ):
+            continue
+        try:
+            rendered = _render_run_report(run_id, other, section, shrunk)
+        except _UnrenderableReportError:
+            continue
+        shrunk = rendered.encode("utf-8")
+        shrinking.append(other)
+    return shrunk, merged, shrinking
 
 
 def _rendered_report(
@@ -1468,11 +1521,14 @@ def _rendered_report(
     decision can be checked before it is accepted. The size limit includes
     the other accepted decisions of the run not yet written, so accepting
     one never leaves another unwritable, and leaves room for the coverage
-    section closing the run adds. Those may be written in any order, so each
-    is reserved at the larger of its current and its merged size: a section
-    another decision will shrink still holds its bytes until it is written.
-    One that can never be written, even alone on the current report, is
-    withdrawn when recovered, so nothing is reserved for it.
+    section closing the run adds. Those are counted as they will be once
+    every one is written, after the replacements and retractions that free
+    room: their recovery writes those first (see
+    :func:`_withdraw_if_unrenderable`). One that can never be written, even
+    alone on that report, is withdrawn when recovered, so nothing is
+    reserved for it. A report that fits only once those are written raises
+    :class:`_DeferredReportError`: it cannot be written now. Storing a
+    report that is already written needs no room.
     """
     workspace = _workspace(workspace)
     run_id = _validate_run_id(run_id)
@@ -1490,28 +1546,60 @@ def _rendered_report(
     report_data = _render_run_report(run_id, target_id, section, existing).encode(
         "utf-8"
     )
-    reserved = report_data
-    for other, other_report, other_replaces in _outstanding_sections(
-        workspace, run_id, target_id
-    ):
-        other_section = _merged_section(
-            None if existing is None else _section_in(existing, other),
-            other_report,
-            other_replaces,
-        )
+    if report_data == existing:
+        return destination, report_data
+    shrunk, merged, _ = _shrunk_report(
+        run_id, existing, _outstanding_sections(workspace, run_id, target_id)
+    )
+    final = _render_run_report(run_id, target_id, section, shrunk).encode("utf-8")
+    for other, other_section in merged:
         try:
-            alone = _render_run_report(run_id, other, other_section, existing)
-            grown = _render_run_report(run_id, other, other_section, reserved)
+            alone = _render_run_report(run_id, other, other_section, shrunk)
+            grown = _render_run_report(run_id, other, other_section, final)
         except _UnrenderableReportError:
             continue
-        if len(alone.encode("utf-8")) > _MAX_SNAPSHOT_BYTES:
-            continue
-        grown_data = grown.encode("utf-8")
-        if len(grown_data) > len(reserved):
-            reserved = grown_data
-    if len(reserved) > _MAX_SNAPSHOT_BYTES:
+        if len(alone.encode("utf-8")) <= _MAX_SNAPSHOT_BYTES:
+            final = grown.encode("utf-8")
+    if len(final) > _MAX_SNAPSHOT_BYTES:
         raise _UnrenderableReportError("report size is invalid")
+    if len(report_data) > _MAX_SNAPSHOT_BYTES:
+        raise _DeferredReportError(
+            "report size is invalid until the run's other accepted decisions "
+            "that free room are written; settle those (see pending), then "
+            "repeat the decision"
+        )
     return destination, report_data
+
+
+_SHRINKS_IN_PROGRESS: ContextVar[frozenset[str]] = ContextVar(
+    "_SHRINKS_IN_PROGRESS", default=frozenset()
+)
+
+
+def _write_shrinking_decisions(workspace: Path, run_id: str, target_id: str) -> None:
+    """Complete the run's other accepted decisions that free report room.
+
+    A decision accepted earlier may fit only after those are written, so they
+    are recovered first instead of the decision being withdrawn. Targets
+    already doing this are skipped, so recoveries never recurse endlessly.
+    One that cannot complete now leaves the waiting decision accepted.
+    """
+    state = _state_dir(workspace)
+    existing = _read_optional_report(_report_path(_report_dir(workspace), run_id))
+    _, _, shrinking = _shrunk_report(
+        run_id, existing, _outstanding_sections(workspace, run_id, target_id)
+    )
+    active = _SHRINKS_IN_PROGRESS.get()
+    token = _SHRINKS_IN_PROGRESS.set(active | {target_id, *shrinking})
+    try:
+        for other in shrinking:
+            if other not in active:
+                # A failure is reported by that target's own recovery; this
+                # decision then waits (see :class:`_DeferredReportError`).
+                with suppress(WorkspaceError):
+                    _recover_pending(state, other)
+    finally:
+        _SHRINKS_IN_PROGRESS.reset(token)
 
 
 def _write_report(
@@ -1532,17 +1620,12 @@ def _write_report(
 def _remove_report_section(root: Path, run_id: str, target_id: str) -> None:
     """Remove a target's managed section, if present, from an existing run report."""
     destination = _report_path(_report_dir(root), run_id)
-    text = _read_text_bytes(destination, "report", _MAX_REPORT_BYTES).decode("utf-8")
-    start = text.find(f"<!-- wsum:target {target_id}:start -->")
-    if start < 0:
+    data = _read_text_bytes(destination, "report", _MAX_REPORT_BYTES)
+    remaining = _without_section(data, target_id)
+    if remaining is data:
         return
-    end_marker = f"<!-- wsum:target {target_id}:end -->"
-    end = text.find(end_marker, start)
-    if end < 0:
-        raise WorkspaceError("report contains invalid managed section")
-    remaining = text[:start].rstrip() + text[end + len(end_marker) :]
-    if "<!-- wsum:target " in remaining:
-        _store_report(destination, remaining.encode("utf-8"))
+    if b"<!-- wsum:target " in remaining:
+        _store_report(destination, remaining)
         return
     # Without any section the run reported no material change, and such a
     # run has no report: a header alone must never be delivered.
@@ -2694,21 +2777,34 @@ def _withdraw_if_unrenderable(
     rendering them. One that can never be written is withdrawn, so its review
     stays pending for a corrected decision instead of blocking every read. Only
     the report's own content justifies that: a failure to read or sync the run
-    report is transient, and the decision then stays accepted.
+    report is transient, and the decision then stays accepted. A report that
+    fits once the run's other accepted decisions free room is written after
+    them, never withdrawn.
+
+    The review keeps how the decision settled an existing section (kept, or
+    replaced as this review's draft), so a corrected decision or a discard
+    never mistakes that section for this review's committed report.
     """
     target_id = _validate_target_id(record.get("target_id"))
     report = record["report"]
     if not isinstance(report, str):
         return
+    run_id = str(record["run_id"])
+    replaces = _record_replaces(root, state, record)
     try:
-        _rendered_report(
-            root,
-            str(record["run_id"]),
-            target_id,
-            report,
-            _record_replaces(root, state, record),
-        )
+        try:
+            _rendered_report(root, run_id, target_id, report, replaces)
+        except _DeferredReportError:
+            _write_shrinking_decisions(root, run_id, target_id)
+            _rendered_report(root, run_id, target_id, report, replaces)
     except _UnrenderableReportError as exc:
+        section = _report_section(root, run_id, target_id)
+        if section is not None:
+            _record_section_choice(
+                state,
+                target_id,
+                "retract" if replaces == _text_sha256(section) else "keep",
+            )
         if record.get("kind") == "archive":
             # The frozen diff may hold the only changed lines left once the
             # baseline advanced; the review keeps them. Its staged bundle has
@@ -2772,6 +2868,55 @@ def _section_owner(state: Path, pending: Mapping[str, object]) -> str:
     return "stale"
 
 
+def _settled_choice(pending: Mapping[str, object], section: str | None) -> str | None:
+    """Return the keep/retract choice recorded for exactly this run section."""
+    settled = pending.get("settled_section")
+    if section is None or not isinstance(settled, dict):
+        return None
+    settled = cast("dict[str, str]", settled)
+    return settled["choice"] if settled["sha256"] == _text_sha256(section) else None
+
+
+def _record_section_choice(state: Path, target_id: str, choice: str) -> None:
+    """Durably record a person's keep/retract choice for the review's section.
+
+    It binds the section as it is now, so it outlives a withdrawn decision:
+    the corrected decision, or a discard, then honors it instead of reading
+    the section as this review's committed report.
+    """
+    paths = _existing_pending_paths(state, target_id)
+    if paths is None or _optional_lstat(paths[0], "pending decision") is None:
+        return
+    pending = _read_pending(state, target_id)
+    section = _report_section(state.parent.parent, str(pending["run_id"]), target_id)
+    if section is None or _settled_choice(pending, section) == choice:
+        return
+    settled = {"choice": choice, "sha256": _text_sha256(section)}
+    _write_pending_file(paths[0], {**pending, "settled_section": settled})
+
+
+def _retract_settled_section(state: Path, target_id: str) -> None:
+    """Remove the review's section if a person chose to retract it."""
+    pending = _read_pending(state, target_id)
+    run_id = str(pending["run_id"])
+    root = state.parent.parent
+    if _settled_choice(pending, _report_section(root, run_id, target_id)) == (
+        "retract"
+    ):
+        _remove_report_section(root, run_id, target_id)
+
+
+def _is_unresolved(
+    state: Path, pending: Mapping[str, object], section: str | None
+) -> bool:
+    """Return whether only a person can tell whose this run section is."""
+    return (
+        section is not None
+        and _settled_choice(pending, section) is None
+        and _section_owner(state, pending) == "unresolved"
+    )
+
+
 def _require_resolved_section(state: Path, target_id: str) -> None:
     """Refuse to settle a review whose section's owner only a person can tell."""
     paths = _existing_pending_paths(state, target_id)
@@ -2779,9 +2924,8 @@ def _require_resolved_section(state: Path, target_id: str) -> None:
         return
     pending = _read_pending(state, target_id)
     root = state.parent.parent
-    if (
-        _report_section(root, str(pending["run_id"]), target_id) is not None
-        and _section_owner(state, pending) == "unresolved"
+    if _is_unresolved(
+        state, pending, _report_section(root, str(pending["run_id"]), target_id)
     ):
         raise _UnresolvedSectionError(_UNRESOLVED_SECTION)
 
@@ -2811,8 +2955,8 @@ def _record_replaces(
     section may be this review's unaccepted draft or an earlier revision's
     accepted report; once the baseline advanced, even a non-material
     decision cannot tell them apart. Only ``section_choice`` (``"keep"`` or
-    ``"retract"``) settles that; without it this raises
-    :class:`_UnresolvedSectionError`.
+    ``"retract"``, given now or recorded on the review for this section)
+    settles that; without it this raises :class:`_UnresolvedSectionError`.
     """
     if "replaces" in record:
         return cast("str | None", record["replaces"])
@@ -2824,6 +2968,7 @@ def _record_replaces(
     if isinstance(report, str) and _merged_section(section, report, None) == section:
         return None
     pending = _read_pending(state, target_id)
+    section_choice = section_choice or _settled_choice(pending, section)
     if _section_owner(state, pending) == "stale" or section_choice == "retract":
         return _text_sha256(section)
     if section_choice == "keep":
@@ -2912,7 +3057,9 @@ def _settle_discarded_review(
     was reported, so it stays and coverage keeps the review's outcome;
     otherwise the change was not reported and the run's coverage says so. A
     section whose owner is unresolved is kept or retracted only as the
-    discard's ``section_choice`` says.
+    discard's ``section_choice`` (or the choice recorded on the review for
+    that section) says; such a choice also overrides a committed reading, as
+    it does for a withdrawn decision whose baseline already advanced.
     The discard intent is durable first, so an interruption can only finish
     this discard, never let the review be finalized afterwards.
     """
@@ -2922,11 +3069,15 @@ def _settle_discarded_review(
     pending = _read_pending(state, target_id)
     run_id = str(pending["run_id"])
     root = state.parent.parent
-    if _report_section(root, run_id, target_id) is not None:
+    section = _report_section(root, run_id, target_id)
+    if section is not None:
+        if section_choice not in _SECTION_CHOICES:
+            # A choice made for this section before a decision was withdrawn.
+            section_choice = _settled_choice(pending, section)
         owner = _section_owner(state, pending)
-        if owner == "review":
+        if owner == "review" and section_choice is None:
             return
-        if owner == "unresolved" and section_choice not in {"keep", "retract"}:
+        if owner == "unresolved" and section_choice is None:
             raise _UnresolvedSectionError(_UNRESOLVED_SECTION)
         if owner == "stale" or section_choice == "retract":
             _remove_report_section(root, run_id, target_id)
@@ -3137,7 +3288,15 @@ def check(
         else {**review, "target_inactive": True}
         for review in cast("list[dict[str, object]]", existing["reviews"])
     ]
-    pending_ids = {str(review["target_id"]) for review in retained_reviews}
+    # A blocked recovery keeps its target out of this run: nothing may be
+    # fetched or ingested for it until the blocked transaction is settled.
+    blocked = {
+        str(item["target_id"]): str(item["error"])
+        for item in cast("list[dict[str, object]]", existing.get("blocked", []))
+    }
+    pending_ids = {str(review["target_id"]) for review in retained_reviews} | set(
+        blocked
+    )
 
     state = _state_dir(root)
     run_id = _new_run_id()
@@ -3145,6 +3304,14 @@ def check(
     closed_runs = _close_resolved_runs(root, state)
     outcomes: list[dict[str, object]] = list(retained_reviews)
     for target in configured_targets:
+        if str(target["target_id"]) in blocked:
+            outcomes.append({
+                "action": "error",
+                "target_id": target["target_id"],
+                "name": target["name"],
+                "error": blocked[str(target["target_id"])],
+            })
+            continue
         if str(target["target_id"]) in pending_ids:
             continue
         if target["action"] == "skip_disabled":
@@ -3380,6 +3547,16 @@ def _validate_pending_context(pending: Mapping[str, object]) -> None:
         _validate_link_review(pending["link_review"])
     if pending.get("diff_bound") not in _DIFF_BOUNDS:
         raise WorkspaceError("pending decision is invalid")
+    if "settled_section" in pending:
+        settled = pending["settled_section"]
+        if (
+            not isinstance(settled, dict)
+            or set(cast("dict[str, object]", settled)) != {"choice", "sha256"}
+            or cast("dict[str, object]", settled)["choice"] not in _SECTION_CHOICES
+            or not isinstance(cast("dict[str, object]", settled)["sha256"], str)
+            or not _SHA256_RE.fullmatch(cast("dict[str, str]", settled)["sha256"])
+        ):
+            raise WorkspaceError("pending decision is invalid")
 
 
 def _read_pending_json(path: Path) -> object:
@@ -3524,10 +3701,10 @@ def _pending_review(
             baseline.decode("utf-8").splitlines(),
         )
 
-    unresolved = (
-        _report_section(state.parent.parent, str(pending["run_id"]), target_id)
-        is not None
-        and _section_owner(state, pending) == "unresolved"
+    unresolved = _is_unresolved(
+        state,
+        pending,
+        _report_section(state.parent.parent, str(pending["run_id"]), target_id),
     )
     return {
         "action": "review",
@@ -3600,9 +3777,9 @@ def _collect_pending_reviews(
             _prepare_pending_for_read(state, pending_target_id)
         except WorkspaceError as exc:
             record = _read_recovery_record(state, pending_target_id)
-            if not isinstance(exc, _UnresolvedSectionError) and (
-                record is None or record["kind"] != "archive"
-            ):
+            if not isinstance(
+                exc, (_UnresolvedSectionError, _DeferredReportError)
+            ) and (record is None or record["kind"] != "archive"):
                 raise
             if pending_target_id == target_id:
                 raise
@@ -3648,6 +3825,28 @@ def _collect_pending_reviews(
     return result
 
 
+def _finish_interrupted_discard(
+    state: Path, target_id: str, intent: Mapping[str, object], section: str | None
+) -> dict[str, object]:
+    """Finish an interrupted discard; one on an unresolved section needs a choice."""
+    if section is not None and intent.get("section") is None:
+        _write_recovery_record(state, {**intent, "section": section})
+    paths = _existing_pending_paths(state, target_id)
+    run_id = None
+    unread: list[str] = []
+    if paths is not None and _optional_lstat(paths[0], "pending decision"):
+        pending = _read_pending(state, target_id)
+        run_id = pending["run_id"]
+        unread = _unverified_links(pending)
+    _recover_pending(state, target_id)
+    return {
+        "action": "discarded",
+        "run_id": run_id,
+        "target_id": target_id,
+        **({"unverified_links": unread} if unread else {}),
+    }
+
+
 def discard_pending(
     workspace: str | Path, target_id: str, *, section: str | None = None
 ) -> dict[str, object]:
@@ -3666,24 +3865,7 @@ def discard_pending(
         and intent["kind"] == "cleanup"
         and intent.get("purpose") == "discard"
     ):
-        # Finish the interrupted discard; one left on an unresolved section
-        # waits for exactly this choice.
-        if section is not None and intent.get("section") is None:
-            _write_recovery_record(state, {**intent, "section": section})
-        paths = _existing_pending_paths(state, target_id)
-        run_id = None
-        unread: list[str] = []
-        if paths is not None and _optional_lstat(paths[0], "pending decision"):
-            pending = _read_pending(state, target_id)
-            run_id = pending["run_id"]
-            unread = _unverified_links(pending)
-        _recover_pending(state, target_id)
-        return {
-            "action": "discarded",
-            "run_id": run_id,
-            "target_id": target_id,
-            **({"unverified_links": unread} if unread else {}),
-        }
+        return _finish_interrupted_discard(state, target_id, intent, section)
     settled = False
     if (
         section is not None
@@ -3693,13 +3875,19 @@ def discard_pending(
     ):
         # An earlier version's accepted decision waits for exactly this
         # choice; it settles the section, and the decision then completes.
-        intent = {**intent, "replaces": _record_replaces(root, state, intent, section)}
+        # The review keeps the choice first, so it outlives a withdrawal.
+        replaces = _record_replaces(root, state, intent, section)
+        _record_section_choice(state, target_id, section)
+        intent = {**intent, "replaces": replaces}
         _write_recovery_record(state, intent)
         settled = True
     if intent is not None and intent["kind"] == "archive":
         try:
             completed = _complete_archive(root, state, intent)
         except _WithdrawnDecisionError:
+            if settled:
+                _retract_settled_section(state, target_id)
+                raise
             # A frozen report that can never be written no longer binds the
             # review, which can be discarded like any other.
             intent = None
@@ -3715,15 +3903,22 @@ def discard_pending(
                 "nothing remains to discard"
             )
     if intent is not None and intent["kind"] == "decided":
-        with suppress(_WithdrawnDecisionError):
+        try:
             cleanup = _complete_decision(root, state, intent)
-            if cleanup is not None and settled:
-                return _finalized_result(root, cleanup)
-            if cleanup is not None:
-                raise WorkspaceError(
-                    "the accepted decision was completed during recovery; "
-                    "nothing remains to discard"
-                )
+        except _WithdrawnDecisionError:
+            if settled:
+                # The choice settled the section; the review stays pending
+                # for a corrected decision instead of being discarded.
+                _retract_settled_section(state, target_id)
+                raise
+            cleanup = None
+        if cleanup is not None and settled:
+            return _finalized_result(root, cleanup)
+        if cleanup is not None:
+            raise WorkspaceError(
+                "the accepted decision was completed during recovery; "
+                "nothing remains to discard"
+            )
     _prepare_pending_for_read(state, target_id)
     pending = _read_pending(state, target_id)
     run_id = str(pending["run_id"])
@@ -4712,18 +4907,22 @@ def _verify_decision(
     is committed and only the identical report may complete it; otherwise a
     material decision is verified against what remains of the change. Any
     other section an earlier version wrote must be shown to be stale; the
-    decision then replaces it, and its digest is returned.
+    decision then replaces it, and its digest is returned. A keep/retract
+    choice recorded for the section (see :func:`_record_section_choice`)
+    settles it instead: kept, the report follows it; retracted, it is
+    replaced.
     """
     target_id = str(pending["target_id"])
     promoted = hashlib.sha256(baseline).hexdigest() == pending["candidate_sha256"]
     section = _report_section(root, str(pending["run_id"]), target_id)
-    if promoted and section is not None:
+    choice = _settled_choice(pending, section)
+    if promoted and section is not None and choice is None:
         if report is None or section != report.strip():
             raise WorkspaceError(
                 "decision does not match the report already written for this review"
             )
         return None
-    if section is not None and _section_owner(state, pending) == "unresolved":
+    if _is_unresolved(state, pending, section):
         # Earlier versions admitted a later revision into a run that had
         # reported the target, and wrote sections before their decisions.
         raise _UnresolvedSectionError(_UNRESOLVED_SECTION)
@@ -4743,7 +4942,11 @@ def _verify_decision(
             baseline=baseline,
             promoted=promoted,
         )
-    return None if section is None else _text_sha256(section)
+    if section is None or (
+        choice == "keep" and _section_owner(state, pending) != "stale"
+    ):
+        return None
+    return _text_sha256(section)
 
 
 def _unless_withdrawn(

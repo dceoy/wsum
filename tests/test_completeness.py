@@ -3284,9 +3284,11 @@ def test_restored_diff_is_synced_again_when_a_retry_finds_it(
     assert len(synced) == 3
 
 
-def _two_reviews(tmp_path: Path) -> tuple[dict[str, str], str, dict[str, str]]:
+def _two_reviews(
+    tmp_path: Path, rows: str | None = None
+) -> tuple[dict[str, str], str, dict[str, str]]:
     """Return the target IDs, the run ID, and the revisions of two reviews."""
-    targets = _targets(tmp_path)
+    targets = _targets(tmp_path, rows)
     ids = _ids(targets)
     run_id = _check(tmp_path, targets)
     for target_id in ids.values():
@@ -3434,3 +3436,395 @@ def test_legacy_archive_without_a_section_completes_as_frozen(
     assert workspace.pending_reviews(tmp_path) == {"reviews": []}
     assert "> Limit 5" in _report_text(tmp_path, run_id)
     assert list((tmp_path / "internal").glob("evidence/*/committed.json"))
+
+
+# --- Review 6262217102 follow-ups ---
+
+
+@pytest.mark.parametrize("material", [True, False])
+def test_accepted_decision_is_written_after_the_room_others_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, material: bool
+) -> None:
+    ids, run_id, revisions = _two_reviews(tmp_path)
+    state = _state(tmp_path)
+    # A's stale section is large; its accepted correction (or retraction)
+    # frees that room, but is not written yet.
+    workspace._write_report(tmp_path, run_id, ids[_A], f"{_A}\n\n" + "s" * 3000)
+    stale = cast("str", workspace._report_section(tmp_path, run_id, ids[_A]))
+    correction = f"{_A}\n\n> Limit 5\n" if material else None
+    workspace._write_recovery_record(
+        state,
+        workspace._decision_record(
+            ids[_A], revisions[_A], correction, run_id, workspace._text_sha256(stale)
+        ),
+    )
+    # An earlier version accepted B without checking its room.
+    b_report = f"{_B}\n\n> Limit 5\n" + "x" * 2000
+    workspace._write_recovery_record(
+        state, workspace._decision_record(ids[_B], revisions[_B], b_report, run_id)
+    )
+    after = workspace._render_run_report(
+        run_id,
+        ids[_B],
+        b_report,
+        None
+        if correction is None
+        else workspace._render_run_report(run_id, ids[_A], correction, None).encode(),
+    )
+    # B fits once A frees its room, but not beside A's stale section.
+    monkeypatch.setattr(workspace, "_MAX_SNAPSHOT_BYTES", len(after.encode()) + 100)
+    assert (
+        finalize(tmp_path, _limit_decision(ids[_B], revisions[_B], b_report))["action"]
+        == "finalized"
+    )
+    assert workspace._read_recovery_record(state, ids[_A]) is None
+    assert workspace.pending_reviews(tmp_path) == {"reviews": []}
+    text = _report_text(tmp_path, run_id)
+    assert "s" * 3000 not in text
+    assert "x" * 2000 in text
+    assert ("> Limit 5\n" in text.split(ids[_B])[0]) is material
+
+
+def test_fresh_decision_never_spends_room_an_accepted_one_needs_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids, run_id, revisions = _two_reviews(
+        tmp_path, f"Alpha,{_A},true\nBeta,{_B},true\nGamma,{_GAMMA},true\n"
+    )
+    state = _state(tmp_path)
+    workspace._write_report(tmp_path, run_id, ids[_A], f"{_A}\n\n" + "s" * 2500)
+    stale = cast("str", workspace._report_section(tmp_path, run_id, ids[_A]))
+    correction = f"{_A}\n\n> Limit 5\n"
+    workspace._write_recovery_record(
+        state,
+        workspace._decision_record(
+            ids[_A], revisions[_A], correction, run_id, workspace._text_sha256(stale)
+        ),
+    )
+    b_report = f"{_B}\n\n> Limit 5\n" + "x" * 3000
+    workspace._write_recovery_record(
+        state, workspace._decision_record(ids[_B], revisions[_B], b_report, run_id)
+    )
+    c_report = f"{_GAMMA}\n\n> Limit 5\n" + "y" * 1500
+    report_path = tmp_path / "output" / "report" / f"{run_id}.md"
+    now = workspace._render_run_report(
+        run_id, ids[_GAMMA], c_report, report_path.read_bytes()
+    ).encode()
+    monkeypatch.setattr(workspace, "_MAX_SNAPSHOT_BYTES", len(now) + 100)
+    # C fits now, and B never fits beside A's stale section; but once A is
+    # written, B fits only without C.
+    with pytest.raises(WorkspaceError, match="report size is invalid"):
+        finalize(tmp_path, _limit_decision(ids[_GAMMA], revisions[_GAMMA], c_report))
+    assert workspace._read_recovery_record(state, ids[_GAMMA]) is None
+    listed = workspace.pending_reviews(tmp_path)
+    assert [review["target_id"] for review in listed["reviews"]] == [ids[_GAMMA]]  # type: ignore[union-attr,index]
+    text = _report_text(tmp_path, run_id)
+    assert "x" * 3000 in text
+    assert "y" * 1500 not in text
+
+
+def test_room_others_free_is_written_once_per_recovery(
+    tmp_path: Path,
+) -> None:
+    ids, run_id, revisions = _two_reviews(tmp_path)
+    state = _state(tmp_path)
+    workspace._write_report(tmp_path, run_id, ids[_A], f"{_A}\n\n" + "s" * 3000)
+    stale = cast("str", workspace._report_section(tmp_path, run_id, ids[_A]))
+    workspace._write_recovery_record(
+        state,
+        workspace._decision_record(
+            ids[_A], revisions[_A], None, run_id, workspace._text_sha256(stale)
+        ),
+    )
+    # A recovery already freeing A's room never starts it again.
+    token = workspace._SHRINKS_IN_PROGRESS.set(frozenset({ids[_A]}))
+    try:
+        workspace._write_shrinking_decisions(tmp_path, run_id, ids[_B])
+    finally:
+        workspace._SHRINKS_IN_PROGRESS.reset(token)
+    assert workspace._read_recovery_record(state, ids[_A]) is not None
+    workspace._write_shrinking_decisions(tmp_path, run_id, ids[_B])
+    assert workspace._read_recovery_record(state, ids[_A]) is None
+    assert not (tmp_path / "output" / "report" / f"{run_id}.md").exists()
+
+
+def test_unwritable_smaller_replacement_frees_no_room() -> None:
+    run_id = "20260101T000000Z-" + "a" * 8
+    existing = workspace._render_run_report(run_id, "alpha", "s" * 100, None).encode()
+    stale = workspace._text_sha256("s" * 100)
+    bad = f"short {workspace._COVERAGE_START}"
+    shrunk, merged, shrinking = workspace._shrunk_report(
+        run_id, existing, [("alpha", bad, stale), ("beta", None, stale)]
+    )
+    assert shrunk == existing
+    assert merged == [("alpha", bad)]
+    assert shrinking == []
+
+
+def _promoted_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> tuple[str, str, str]:
+    """An earlier version accepted an unwritable report and promoted, then failed.
+
+    The review's run section is unresolved: a draft or an earlier report.
+
+    Returns:
+        The target ID, the run ID, and the review's revision.
+    """
+    bad = f"{_A}\n\n> Limit 5 (corrected)\n{workspace._COVERAGE_START}"
+    target_id, run_id, revision = _in_run_baseline_section(tmp_path)
+    state = _state(tmp_path)
+    pending = workspace._read_pending(state, target_id)
+    if kind == "decided":
+        record = workspace._decision_record(target_id, revision, bad, run_id)
+        workspace._promote_snapshot(
+            state,
+            target_id=target_id,
+            expected_sha256=pending["expected_sha256"],
+            candidate_sha256=pending["candidate_sha256"],
+        )
+    else:
+        targets = _targets(tmp_path, f"Alpha,{_A},true\n")
+        monkeypatch.setattr(workspace, "_withdraw_if_unrenderable", _nothing)
+        with pytest.raises(WorkspaceError, match="reserved marker"):
+            workspace._prepare_archive(tmp_path, state, target_id, bad, targets)
+        monkeypatch.undo()
+        record = cast(
+            "dict[str, object]", workspace._read_recovery_record(state, target_id)
+        )
+    del record["replaces"]
+    workspace._write_recovery_record(state, record)
+    assert workspace._section_owner(state, pending) == "review"
+    return target_id, run_id, revision
+
+
+@pytest.mark.parametrize("kind", ["decided", "archive"])
+@pytest.mark.parametrize("choice", ["keep", "retract"])
+def test_withdrawn_legacy_decision_keeps_the_section_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, choice: str
+) -> None:
+    target_id, run_id, revision = _promoted_legacy(tmp_path, monkeypatch, kind)
+    state = _state(tmp_path)
+    _assert_blocked(tmp_path, target_id)
+    with pytest.raises(WorkspaceError, match="withdrawn"):
+        workspace.discard_pending(tmp_path, target_id, section=choice)
+    # The choice is applied, and the review waits for a corrected decision.
+    assert workspace._read_recovery_record(state, target_id) is None
+    listed = workspace.pending_reviews(tmp_path)
+    assert [review["target_id"] for review in listed["reviews"]] == [target_id]  # type: ignore[union-attr,index]
+    assert "report_section" not in workspace._pending_review(state, target_id)
+    report_path = tmp_path / "output" / "report" / f"{run_id}.md"
+    assert report_path.exists() is (choice == "keep")
+    corrected = f"{_A}\n\n> Limit 5 (corrected)\n"
+    result = finalize(
+        tmp_path,
+        _limit_decision(target_id, revision, corrected),
+        targets=_targets(tmp_path, f"Alpha,{_A},true\n"),
+        archive_evidence=kind == "archive",
+    )
+    assert result["action"] == "finalized"
+    closed = close_run(tmp_path, run_id=run_id)
+    assert closed["not_observed"] == []
+    text = _report_text(tmp_path, run_id)
+    assert "corrected" in text
+    assert ("> Limit 5\n" in text) is (choice == "keep")
+
+
+@pytest.mark.parametrize("choice", ["keep", "retract"])
+def test_discarding_after_a_withdrawal_follows_the_section_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, choice: str
+) -> None:
+    target_id, run_id, _ = _promoted_legacy(tmp_path, monkeypatch, "decided")
+    state = _state(tmp_path)
+    # The choice is recorded, then the withdrawal stops before acting on it.
+    monkeypatch.setattr(workspace, "_retract_settled_section", _nothing)
+    with pytest.raises(WorkspaceError, match="withdrawn"):
+        workspace.discard_pending(tmp_path, target_id, section=choice)
+    monkeypatch.undo()
+    assert "> Limit 5" in _report_text(tmp_path, run_id)
+    # Discarding needs no repeated choice and never reads the section as
+    # this review's committed report.
+    assert workspace.discard_pending(tmp_path, target_id)["action"] == "discarded"
+    closed = close_run(tmp_path, run_id=run_id)
+    assert [item["action"] for item in closed["not_observed"]] == ["discarded"]  # type: ignore[union-attr,index]
+    assert (closed["report_path"] is None) is (choice == "retract")
+    assert workspace._read_recovery_record(state, target_id) is None
+
+
+@pytest.mark.parametrize("settled", ["stale", "kept"])
+def test_withdrawn_promoted_decision_accepts_a_corrected_one(
+    tmp_path: Path, settled: str
+) -> None:
+    bad = f"{_A}\n\n> Limit 5 (corrected)\n{workspace._COVERAGE_START}"
+    target_id, run_id, revision = _in_run_baseline_section(tmp_path)
+    state = _state(tmp_path)
+    section = cast("str", workspace._report_section(tmp_path, run_id, target_id))
+    replaces = workspace._text_sha256(section) if settled == "stale" else None
+    workspace._write_recovery_record(
+        state, workspace._decision_record(target_id, revision, bad, run_id, replaces)
+    )
+    pending = workspace._read_pending(state, target_id)
+    workspace._promote_snapshot(
+        state,
+        target_id=target_id,
+        expected_sha256=pending["expected_sha256"],
+        candidate_sha256=pending["candidate_sha256"],
+    )
+    with pytest.raises(WorkspaceError, match="withdrawn"):
+        finalize(tmp_path, _limit_decision(target_id, revision, bad))
+    corrected = f"{_A}\n\n> Limit 5 (corrected)\n"
+    result = finalize(tmp_path, _limit_decision(target_id, revision, corrected))
+    assert result["action"] == "finalized"
+    text = _report_text(tmp_path, run_id)
+    assert "corrected" in text
+    assert ("> Limit 5\n" in text) is (settled == "kept")
+
+
+def test_section_choice_binds_only_its_section(tmp_path: Path) -> None:
+    target_id, run_id, _ = _in_run_baseline_section(tmp_path)
+    state = _state(tmp_path)
+    workspace._record_section_choice(state, target_id, "keep")
+    pending = workspace._read_pending(state, target_id)
+    section = workspace._report_section(tmp_path, run_id, target_id)
+    assert workspace._settled_choice(pending, section) == "keep"
+    assert workspace._settled_choice(pending, "another section") is None
+    assert workspace._settled_choice(pending, None) is None
+    # Recording the same choice again changes nothing.
+    workspace._record_section_choice(state, target_id, "keep")
+    assert workspace._read_pending(state, target_id) == pending
+    workspace._remove_report_section(tmp_path, run_id, target_id)
+    workspace._record_section_choice(state, target_id, "retract")
+    assert workspace._read_pending(state, target_id) == pending
+    workspace._remove_pending(state, target_id)
+    workspace._record_section_choice(state, target_id, "retract")
+
+
+@pytest.mark.parametrize(
+    "settled",
+    [
+        "keep",
+        {"choice": "maybe", "sha256": "a" * 64},
+        {"choice": "keep", "sha256": "x"},
+        {"choice": "keep", "sha256": 1},
+        {"choice": "keep"},
+    ],
+)
+def test_invalid_section_choice_is_rejected(tmp_path: Path, settled: object) -> None:
+    target_id, _, _ = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    state = _state(tmp_path)
+    pending = workspace._read_pending(state, target_id)
+    path = workspace._pending_paths(state, target_id)[0]
+    path.write_text(json.dumps({**pending, "settled_section": settled}))
+    with pytest.raises(WorkspaceError, match="pending decision is invalid"):
+        workspace._read_pending(state, target_id)
+
+
+def test_agent_fetch_never_requests_a_blocked_target(tmp_path: Path) -> None:
+    target_id, run_id, _ = _legacy_decision(tmp_path, None)
+    targets = _targets(tmp_path)
+    ids = _ids(targets)
+    result = check(tmp_path, targets, compact=True, agent_fetch=True)
+    outcomes = {
+        str(item["target_id"]): item
+        for item in cast("list[dict[str, object]]", result["targets"])
+    }
+    assert outcomes[target_id]["action"] == "error"
+    assert "section 'keep'" in str(outcomes[target_id]["error"])
+    assert outcomes[ids[_B]]["action"] == "agent_fetch_required"
+    manifest = _manifest(tmp_path, str(result["run_id"]))
+    assert list(cast("dict[str, object]", manifest["targets"])) == [ids[_B]]
+    # The blocked target's run is not handed off to the new run.
+    entry = cast("dict[str, dict[str, object]]", _manifest(tmp_path, run_id)["targets"])
+    assert "handed_off_to" not in cast("dict[str, object]", entry[target_id]["outcome"])
+
+
+def test_other_runs_accepted_reports_reserve_no_room(tmp_path: Path) -> None:
+    ids, run_id, revisions = _two_reviews(tmp_path)
+    other_run = "20260101T000000Z-" + "b" * 8
+    workspace._write_recovery_record(
+        _state(tmp_path),
+        workspace._decision_record(ids[_B], revisions[_B], "report", other_run),
+    )
+    assert workspace._outstanding_sections(tmp_path, run_id, ids[_A]) == []
+
+
+def _accepted_before_room(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[dict[str, str], str, dict[str, str]]:
+    """A (listed first) was accepted too large to write before Gamma shrinks.
+
+    Returns:
+        The target IDs, the run ID, and the revisions.
+    """
+    ids, run_id, revisions = _two_reviews(
+        tmp_path, f"Alpha,{_A},true\nGamma,{_GAMMA},true\n"
+    )
+    state = _state(tmp_path)
+    workspace._write_report(tmp_path, run_id, ids[_GAMMA], f"{_GAMMA}\n\n" + "s" * 3000)
+    stale = cast("str", workspace._report_section(tmp_path, run_id, ids[_GAMMA]))
+    correction = f"{_GAMMA}\n\n> Limit 5\n"
+    workspace._write_recovery_record(
+        state,
+        workspace._decision_record(
+            ids[_GAMMA],
+            revisions[_GAMMA],
+            correction,
+            run_id,
+            workspace._text_sha256(stale),
+        ),
+    )
+    a_report = f"{_A}\n\n> Limit 5\n" + "x" * 2000
+    workspace._write_recovery_record(
+        state, workspace._decision_record(ids[_A], revisions[_A], a_report, run_id)
+    )
+    after = workspace._render_run_report(
+        run_id,
+        ids[_A],
+        a_report,
+        workspace._render_run_report(run_id, ids[_GAMMA], correction, None).encode(),
+    )
+    monkeypatch.setattr(workspace, "_MAX_SNAPSHOT_BYTES", len(after.encode()) + 100)
+    return ids, run_id, revisions
+
+
+def test_listing_writes_room_a_later_target_frees_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids, run_id, _ = _accepted_before_room(tmp_path, monkeypatch)
+    assert workspace.pending_reviews(tmp_path) == {"reviews": []}
+    text = _report_text(tmp_path, run_id)
+    assert "s" * 3000 not in text
+    assert "x" * 2000 in text
+    assert workspace._read_recovery_record(_state(tmp_path), ids[_A]) is None
+
+
+def test_decision_waiting_for_room_stays_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids, run_id, revisions = _accepted_before_room(tmp_path, monkeypatch)
+    state = _state(tmp_path)
+    record = workspace._read_recovery_record(state, ids[_A])
+    recover = workspace._recover_pending
+
+    def blocked(state: Path, target_id: str, **kwargs: str | None) -> object:
+        if target_id == ids[_GAMMA]:
+            _interrupt()
+        return recover(state, target_id, **kwargs)
+
+    # Gamma cannot complete now: A waits, accepted, instead of being withdrawn.
+    monkeypatch.setattr(workspace, "_recover_pending", blocked)
+    decision = _limit_decision(
+        ids[_A], revisions[_A], str(cast("dict[str, object]", record)["report"])
+    )
+    with pytest.raises(WorkspaceError, match="free room"):
+        finalize(tmp_path, decision)
+    monkeypatch.setattr(workspace, "_recover_pending", recover)
+    assert workspace._read_recovery_record(state, ids[_A]) == record
+    # A listing shows A as blocked while Gamma, listed later, completes.
+    monkeypatch.setattr(workspace, "_write_shrinking_decisions", _nothing)
+    listed = workspace.pending_reviews(tmp_path)
+    assert listed["reviews"] == []
+    assert [item["target_id"] for item in listed["blocked"]] == [ids[_A]]  # type: ignore[union-attr,index]
+    assert workspace._read_recovery_record(state, ids[_GAMMA]) is None
+    assert finalize(tmp_path, decision)["action"] == "finalized"
+    assert "x" * 2000 in _report_text(tmp_path, run_id)
