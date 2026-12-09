@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import NoReturn, cast
 
@@ -2758,20 +2759,53 @@ def test_linked_evidence_needs_no_page_diff(monkeypatch: pytest.MonkeyPatch) -> 
     )
 
 
+def _promoted_at(tmp_path: Path, target_id: str, run_id: str, offset_ns: int) -> None:
+    """Stamp the baseline ``offset_ns`` after the start second of ``run_id``."""
+    started = datetime.strptime(run_id[:15] + "+0000", "%Y%m%dT%H%M%S%z")
+    stamp = int(started.timestamp()) * 10**9 + offset_ns
+    snapshot = _state(tmp_path) / "snapshots" / f"{target_id}.txt"
+    os.utime(snapshot, ns=(stamp, stamp))
+
+
 def _in_run_baseline_section(tmp_path: Path) -> tuple[str, str, str]:
     """An earlier version wrote this review's section, then stopped.
 
-    The baseline was created by an earlier run in the same second, so its
-    promotion stamp falls after this run started: ownership is unresolved.
+    The baseline was promoted within this run's start second (as when an
+    earlier run closed just before it started), so ownership is unresolved.
+    The stamp is set explicitly: how far apart the two runs really start
+    depends on the machine's speed.
 
     Returns:
         The target ID, the run ID, and the review's revision.
     """
     target_id, run_id, revision = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    _promoted_at(tmp_path, target_id, run_id, 500 * 10**6)
     workspace._write_report(tmp_path, run_id, target_id, f"{_A}\n\n> Limit 5\n")
     pending = workspace._read_pending(_state(tmp_path), target_id)
     assert workspace._section_owner(_state(tmp_path), pending) == "unresolved"
     return target_id, run_id, revision
+
+
+@pytest.mark.parametrize(
+    ("offset_ns", "owner"),
+    [
+        (-3600 * 10**9, "stale"),
+        (-2 * 10**9, "stale"),
+        (-(10**9) - 1, "stale"),
+        (-(10**9), "unresolved"),
+        (-(10**6), "unresolved"),
+        (0, "unresolved"),
+        (500 * 10**6, "unresolved"),
+        (3600 * 10**9, "unresolved"),
+    ],
+)
+def test_section_owner_follows_the_promotion_stamp(
+    tmp_path: Path, offset_ns: int, owner: str
+) -> None:
+    target_id, run_id, _ = _limit_review(tmp_path, "Limit 4\n", "Limit 5\n")
+    _promoted_at(tmp_path, target_id, run_id, offset_ns)
+    pending = workspace._read_pending(_state(tmp_path), target_id)
+    assert workspace._section_owner(_state(tmp_path), pending) == owner
 
 
 def test_unresolved_section_is_never_kept_or_retracted_silently(

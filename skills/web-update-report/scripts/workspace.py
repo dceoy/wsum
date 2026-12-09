@@ -2690,6 +2690,9 @@ def _withdraw_if_unrenderable(
         ) from exc
 
 
+# How far before a run's start second a promotion stamp may still be in it.
+_PROMOTION_STAMP_SLACK_SECONDS = 1
+
 _UNRESOLVED_SECTION = (
     "this run's report has a section for this target that an earlier version "
     "wrote without recording whose it is: it is either this review's "
@@ -2707,9 +2710,10 @@ def _section_owner(state: Path, pending: Mapping[str, object]) -> str:
     review's own committed report (``"review"``) when this review's baseline
     already advanced. While the baseline is still the one the review
     replaces, it is this review's unbacked section (``"stale"``) if that
-    baseline was promoted before the run started: promotion stamps are always
-    later than the start of the run promoting them. A baseline promoted in or
-    just before the run is ``"unresolved"``: before a run refused a later
+    baseline was promoted clearly before the run started: promotion stamps are
+    never earlier than the start of the run promoting them, less the stamps'
+    granularity and clock lag. A baseline promoted in or just before the run
+    is ``"unresolved"``: before a run refused a later
     changed revision of a target it had reported, the section may also be an
     earlier revision's accepted report, and nothing recorded tells them apart.
     """
@@ -2727,7 +2731,11 @@ def _section_owner(state: Path, pending: Mapping[str, object]) -> str:
     )
     # The snapshot was just read, so it exists (or the stat fails closed).
     promoted = cast("os.stat_result", _optional_lstat(path, "snapshot"))
-    if promoted.st_mtime_ns > int(started.timestamp()) * 10**9:
+    # File stamps may be truncated to whole seconds or lag the clock the run
+    # ID was taken from, so an in-run promotion can carry a stamp at or just
+    # before the run's start second; any stamp that close stays unresolved.
+    cutoff = (int(started.timestamp()) - _PROMOTION_STAMP_SLACK_SECONDS) * 10**9
+    if promoted.st_mtime_ns >= cutoff:
         return "unresolved"
     return "stale"
 
