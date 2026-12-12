@@ -2,6 +2,8 @@
 
 Local-first Agent Skills for monitoring public web pages, PDFs, and feeds, researching meaningful changes, and producing cited Markdown reports. **The AI agent fetches pages with its Web fetch tool and handles materiality decisions and research; Python handles normalization, diffing, and durable state without network access.** Google Workspace delivery is optional.
 
+Where the Web fetch tool summarizes or quote-limits pages instead of returning them verbatim (as on Claude Code on the web), list-like pages such as news indexes, changelogs, release feeds and advisories use **item mode**: the agent asks for the page's update entries as JSON and the core reviews only entries it has never seen, so new posts are still caught without a full copy of the page. See [the workspace reference](skills/web-update-report/references/workspace-api.md).
+
 ## Choose an entrypoint
 
 | Goal                                               | Invoke                                                           | Required skills |

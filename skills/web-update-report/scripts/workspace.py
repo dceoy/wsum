@@ -19,11 +19,11 @@ import tempfile
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic, time_ns
 from typing import Any, cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import monitor
 
@@ -64,6 +64,25 @@ _HANDED_OFF_OUTCOMES = frozenset({"removed", "superseded"})
 _MAX_OUTCOME_REASON_CHARS = 500
 _LEGACY_SUPERSEDED = "observed by run "
 _FETCH_FIDELITIES = ("verbatim", "partial")
+_ITEMS_FIDELITY = "items"
+_PAGE_FIDELITIES = (*_FETCH_FIDELITIES, _ITEMS_FIDELITY)
+_ITEM_LEDGER_HEADER = "wsum-items/1 copy="
+_ITEM_NO_COPY = "unknown"
+_ITEM_NONE = "-"
+_ITEM_SEPARATOR = " | "
+_MAX_ITEMS_FILE_BYTES = 512 * 1024
+_MAX_ITEMS_PER_FETCH = 200
+_MAX_LEDGER_ITEMS = 1_000
+_MAX_ITEM_TITLE_CHARS = 500
+_MAX_ITEM_DATE_CHARS = 64
+_MAX_ITEM_URL_CHARS = 4_096
+_DEFAULT_MAX_COPY_AGE_DAYS = 7
+_ITEM_CLOCK_SKEW = timedelta(days=1)
+_ITEM_TRACKING_QUERY_RE = re.compile(
+    r"^(?:utm_[a-z0-9_]*|fbclid|gclid|mc_cid|mc_eid|ref|ref_src|source)$"
+)
+_ITEM_TITLE_KEY_RE = re.compile(r"[\W_]+")
+_ITEM_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_EVIDENCE_EXCERPTS = 20
 _MAX_EVIDENCE_CHARS = 2_000
 _REMOVED_PREFIX = "Removed: "
@@ -3401,6 +3420,291 @@ def check(
     return result
 
 
+def _item_text(value: object, field: str, limit: int) -> str:
+    """Return one single-line item field with ``|`` neutralized."""
+    if not isinstance(value, str):
+        raise WorkspaceError(f"item {field} must be a string")
+    text = " ".join(value.split()).replace("|", "/")
+    if not text or len(text) > limit or _ITEM_CONTROL_RE.search(text):
+        raise WorkspaceError(f"item {field} is empty, too long, or invalid")
+    return text
+
+
+def _item_url(value: object) -> str | None:
+    """Validate an optional absolute HTTP(S) item link and drop its fragment."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > _MAX_ITEM_URL_CHARS:
+        raise WorkspaceError("item url must be a string within the size limit")
+    text = value.strip()
+    parts = urlsplit(text)
+    if (
+        parts.scheme.lower() not in {"http", "https"}
+        or not parts.hostname
+        or monitor.url_has_credentials(text)
+        or any(character.isspace() for character in text)
+        or _ITEM_CONTROL_RE.search(text)
+    ):
+        raise WorkspaceError("item url must be an absolute HTTP(S) URL")
+    return parts._replace(fragment="").geturl().replace("|", "%7C")
+
+
+def _item_title_key(title: str) -> str:
+    """Return a title's identity, ignoring case, punctuation, and spacing."""
+    return _ITEM_TITLE_KEY_RE.sub(" ", title.casefold()).strip()
+
+
+def _item_url_key(url: str) -> str:
+    """Return a link's identity without fragment, trailing slash, or tracking."""
+    parts = urlsplit(url)
+    query = urlencode([
+        (name, value)
+        for name, value in parse_qsl(parts.query, keep_blank_values=True)
+        if not _ITEM_TRACKING_QUERY_RE.fullmatch(name.lower())
+    ])
+    path = parts.path.rstrip("/") or "/"
+    host = (parts.hostname or "").lower()
+    port = f":{parts.port}" if parts.port else ""
+    return f"{host}{port}{path}" + (f"?{query}" if query else "")
+
+
+def _item_keys(
+    items: Sequence[Mapping[str, str | None]], page_url: str
+) -> list[tuple[str | None, str]]:
+    """Return each item's (link key, title key).
+
+    A link identifies an item only when it is the item's own: one that is not
+    the monitored page and that no other item in the same list shares (a page
+    whose entries all point at one overview page is identified by titles).
+    """
+    page_key = _item_url_key(page_url)
+    url_keys = [
+        None if item["url"] is None else _item_url_key(item["url"]) for item in items
+    ]
+    return [
+        (
+            None if key is None or key == page_key or url_keys.count(key) > 1 else key,
+            _item_title_key(str(item["title"])),
+        )
+        for item, key in zip(items, url_keys, strict=True)
+    ]
+
+
+def _parse_copy_time(value: object) -> datetime | None:
+    """Parse a fetch tool's ``retrieved_at`` (ISO 8601 or ``YYYY-MM-DD HH:MM UTC``)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise WorkspaceError("retrieved_at must be a string or null")
+    text = value.strip()
+    if text.endswith(" UTC"):
+        text = text[:-4] + "+00:00"
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise WorkspaceError("retrieved_at is not a UTC timestamp") from exc
+    if parsed.tzinfo is None:
+        raise WorkspaceError("retrieved_at must include a UTC offset")
+    return parsed.astimezone(UTC).replace(second=0, microsecond=0)
+
+
+def _format_copy_time(value: datetime | None) -> str:
+    return _ITEM_NO_COPY if value is None else value.strftime("%Y-%m-%dT%H:%MZ")
+
+
+def _read_items(path: Path) -> tuple[list[dict[str, str | None]], datetime | None]:
+    """Read the agent's ``{"items": [...], "retrieved_at": ...}`` extraction."""
+    document = _json_object(
+        _read_limited(path, _MAX_ITEMS_FILE_BYTES, "items file"), "items file"
+    )
+    raw_items = document.get("items")
+    if (
+        not set(document) <= {"items", "retrieved_at"}
+        or not isinstance(raw_items, list)
+        or len(cast("list[object]", raw_items)) > _MAX_ITEMS_PER_FETCH
+    ):
+        raise WorkspaceError(
+            f"items file must hold an items array of at most {_MAX_ITEMS_PER_FETCH}"
+        )
+    items: list[dict[str, str | None]] = []
+    for raw in cast("list[object]", raw_items):
+        if not isinstance(raw, dict) or not set(cast("dict[str, object]", raw)) <= {
+            "title",
+            "date",
+            "url",
+        }:
+            raise WorkspaceError("each item must be an object of title, date, url")
+        entry = cast("dict[str, object]", raw)
+        date = entry.get("date")
+        items.append({
+            "title": _item_text(entry.get("title"), "title", _MAX_ITEM_TITLE_CHARS),
+            "date": None
+            if date is None
+            else _item_text(date, "date", _MAX_ITEM_DATE_CHARS),
+            "url": _item_url(entry.get("url")),
+        })
+    return items, _parse_copy_time(document.get("retrieved_at"))
+
+
+def _item_line(item: Mapping[str, str | None]) -> str:
+    return _ITEM_SEPARATOR.join([
+        "- " + str(item["title"]),
+        item["date"] or _ITEM_NONE,
+        item["url"] or _ITEM_NONE,
+    ])
+
+
+def _parse_item_ledger(
+    text: str,
+) -> tuple[list[dict[str, str | None]], datetime | None] | None:
+    """Parse an item-ledger baseline, or return ``None`` for a page-text one."""
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith(_ITEM_LEDGER_HEADER):
+        return None
+    copy = lines[0].removeprefix(_ITEM_LEDGER_HEADER)
+    items: list[dict[str, str | None]] = []
+    for line in lines[1:]:
+        fields = line.split(_ITEM_SEPARATOR)
+        if len(fields) != 3 or not fields[0].startswith("- "):  # ruff: ignore[magic-value-comparison]
+            raise WorkspaceError("item ledger baseline is invalid")
+        title, date, url = fields
+        items.append({
+            "title": title[2:],
+            "date": None if date == _ITEM_NONE else date,
+            "url": None if url == _ITEM_NONE else url,
+        })
+    return items, None if copy == _ITEM_NO_COPY else _parse_copy_time(copy)
+
+
+def _render_item_ledger(
+    items: Sequence[Mapping[str, str | None]], copy: datetime | None
+) -> str:
+    lines = [_ITEM_LEDGER_HEADER + _format_copy_time(copy)]
+    lines.extend(_item_line(item) for item in items[:_MAX_LEDGER_ITEMS])
+    return "\n".join(lines) + "\n"
+
+
+def _record_ingested(
+    state: Path, run_id: str, target_id: str, result: dict[str, object]
+) -> dict[str, object]:
+    """Record an ingested target's observation time and run outcome."""
+    if result.get("action") in _OBSERVED_OUTCOMES:
+        _try_record_observation(state, target_id, "last_checked_at")
+    _record_run_outcome(state, run_id, target_id, str(result["action"]))
+    return result
+
+
+def _new_items(
+    items: Sequence[dict[str, str | None]],
+    seen_items: Sequence[Mapping[str, str | None]],
+    page_url: str,
+) -> list[dict[str, str | None]]:
+    """Return items whose own link and title were both never seen, once each."""
+    seen_keys = _item_keys(seen_items, page_url)
+    seen_links = {link for link, _title in seen_keys if link is not None}
+    seen_titles = {title for _link, title in seen_keys}
+    new_items: list[dict[str, str | None]] = []
+    for item, (link, title) in zip(items, _item_keys(items, page_url), strict=True):
+        if (link is None or link not in seen_links) and title not in seen_titles:
+            new_items.append(item)
+        if link is not None:
+            seen_links.add(link)
+        seen_titles.add(title)
+    return new_items
+
+
+def _ingest_items(
+    state: Path,
+    target: Mapping[str, object],
+    run_id: str,
+    input_path: Path,
+    *,
+    max_copy_age_days: int,
+    now: datetime,
+) -> dict[str, object]:
+    """Ingest a structured item list as a seen-item ledger.
+
+    The baseline is the ledger of every item already seen (newest first). Only
+    an item whose own link and whose title were both never seen changes the
+    candidate, so a summarized or partial listing that drops, reorders, or
+    rewords older entries is ``unchanged`` instead of a spurious review. A
+    stored copy older than ``max_copy_age_days`` or than the copy the baseline
+    was built from cannot report ``unchanged``: without new items it is the run
+    outcome ``fetch_incomplete`` (reason ``stale_copy``).
+    """
+    target_id = str(target["target_id"])
+    items, copy = _read_items(input_path)
+    if not items:
+        _record_run_outcome(
+            state, run_id, target_id, "fetch_incomplete", reason="no_items"
+        )
+        return {
+            "action": "fetch_incomplete",
+            "reason": "no_items",
+            "run_id": run_id,
+            "target_id": target_id,
+            "name": target["name"],
+        }
+    if copy is not None and copy > now + _ITEM_CLOCK_SKEW:
+        raise WorkspaceError("retrieved_at is in the future")
+    previous_data = _read_snapshot(state / "snapshots" / f"{target_id}.txt")
+    ledger = (
+        None
+        if previous_data is None
+        else _parse_item_ledger(previous_data.decode("utf-8"))
+    )
+    seen_items, seen_copy = ledger or ([], None)
+    new_items = _new_items(items, seen_items, str(target["url"]))
+    stale = copy is not None and (
+        now - copy > timedelta(days=max_copy_age_days)
+        or (seen_copy is not None and copy < seen_copy)
+    )
+    if ledger is not None and not new_items and stale:
+        _record_run_outcome(
+            state, run_id, target_id, "fetch_incomplete", reason="stale_copy"
+        )
+        return {
+            "action": "fetch_incomplete",
+            "reason": "stale_copy",
+            "retrieved_at": _format_copy_time(copy),
+            "run_id": run_id,
+            "target_id": target_id,
+            "name": target["name"],
+        }
+    if ledger is not None and not new_items:
+        candidate = cast("bytes", previous_data).decode("utf-8")
+    else:
+        newest = max(
+            (value for value in (copy, seen_copy) if value is not None),
+            default=None,
+        )
+        candidate = _render_item_ledger([*new_items, *seen_items], newest)
+    with tempfile.TemporaryDirectory(prefix=".items-", dir=state) as staging:
+        page = Path(staging) / "items.txt"
+        page.write_text(candidate, encoding="utf-8")
+        result = _monitor_target_from_source(
+            state,
+            target,
+            run_id,
+            [
+                "--input",
+                str(page),
+                "--source-url",
+                str(target["url"]),
+                "--content-type",
+                "text/plain",
+            ],
+            link_depth=0,
+        )
+    return {
+        **_record_ingested(state, run_id, target_id, result),
+        "new_items": len(new_items),
+        "retrieved_at": _format_copy_time(copy),
+    }
+
+
 def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
     workspace: str | Path,
     targets: str | Path,
@@ -3415,6 +3719,8 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
     max_links: int = _MAX_LINKS,
     linked_documents_path: str | Path | None = None,
     fidelity: str = "verbatim",
+    max_copy_age_days: int = _DEFAULT_MAX_COPY_AGE_DAYS,
+    now: datetime | None = None,
 ) -> dict[str, object]:
     """Ingest content fetched by the main agent.
 
@@ -3430,8 +3736,16 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
     manifest instead of being fetched. If the manifest lacks any URL the
     traversal needs, nothing is recorded and ``agent_links_required`` lists
     the URLs to fetch before calling again with the same input.
+
+    ``items`` reads ``input_path`` as a structured list of the page's update
+    entries (title, date, link) plus the tool's ``retrieved_at`` and keeps a
+    seen-item ledger as the baseline (see ``_ingest_items``). It needs no
+    verbatim text, so a summarizing or quote-limited fetch tool can still
+    detect new entries. Links and linked documents are not used in this mode.
     """
     _validate_link_options(link_depth, max_links)
+    if type(max_copy_age_days) is not int or max_copy_age_days < 0:
+        raise WorkspaceError("max_copy_age_days must be a non-negative integer")
     target_id = _validate_target_id(target_id)
     run_id = _validate_run_id(run_id)
     root = _workspace(workspace)
@@ -3449,12 +3763,21 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
         if linked_documents_path is None
         else _read_agent_linked_documents(Path(linked_documents_path))
     )
-    if fidelity not in _FETCH_FIDELITIES:
-        raise WorkspaceError("fidelity must be verbatim or partial")
+    if fidelity not in _PAGE_FIDELITIES:
+        raise WorkspaceError("fidelity must be verbatim, partial, or items")
     state = _state_dir(root)
     _run_target_entry(state, run_id, target_id)
     if _existing_pending_paths(state, target_id) is not None:
         raise WorkspaceError("target already has a pending review")
+    if fidelity == _ITEMS_FIDELITY:
+        return _ingest_items(
+            state,
+            target,
+            run_id,
+            Path(input_path),
+            max_copy_age_days=max_copy_age_days,
+            now=datetime.now(UTC) if now is None else now,
+        )
     content_type_main = content_type.split(";", 1)[0].strip().lower()
     incomplete_reason = (
         "partial_fetch"
@@ -3504,10 +3827,7 @@ def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
             "link_depth": link_depth,
             "max_links": max_links,
         }
-    if result.get("action") in _OBSERVED_OUTCOMES:
-        _try_record_observation(state, target_id, "last_checked_at")
-    _record_run_outcome(state, run_id, target_id, str(result["action"]))
-    return result
+    return _record_ingested(state, run_id, target_id, result)
 
 
 def _validate_interests(value: object) -> list[dict[str, object]]:
@@ -5129,12 +5449,19 @@ def _parser() -> argparse.ArgumentParser:
 
     ingest_parser.add_argument(
         "--fidelity",
-        choices=_FETCH_FIDELITIES,
+        choices=_PAGE_FIDELITIES,
         required=True,
         help=(
             "verbatim: the complete page text as published; partial: the fetch "
-            "tool summarized, paraphrased, truncated, or quote-limited it"
+            "tool summarized, paraphrased, truncated, or quote-limited it; "
+            "items: --input is a JSON list of the page's update entries"
         ),
+    )
+    ingest_parser.add_argument(
+        "--max-copy-age-days",
+        type=int,
+        default=_DEFAULT_MAX_COPY_AGE_DAYS,
+        help="items mode: an older stored copy cannot report unchanged",
     )
 
     failure_parser = subparsers.add_parser("record-failure")
@@ -5193,6 +5520,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_links=args.max_links,
                 linked_documents_path=args.linked_documents,
                 fidelity=args.fidelity,
+                max_copy_age_days=args.max_copy_age_days,
             )
         elif args.command == "record-failure":
             result = record_failure(
