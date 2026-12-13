@@ -362,3 +362,16 @@ def test_main_ingest_passes_items_options(
     assert '"action": "unchanged"' in capsys.readouterr().out
     assert received["fidelity"] == "items"
     assert received["max_copy_age_days"] == 3
+
+
+def test_items_markup_in_fields_round_trips(tmp_path: Path) -> None:
+    site = _Site(tmp_path)
+    items = [
+        _item("Support <p> in summaries", "https://news.example/a?x=<b>", "<1>"),
+        _item("Fix <script> loading"),
+        _item("Read <rss> and <feed> too"),
+    ]
+    assert site.ingest(items)["action"] == "baseline_created"
+    assert "<" not in site.snapshot()
+    assert "- Support &lt;p> in summaries | &lt;1> | " in site.snapshot()
+    assert site.ingest(items)["action"] == "unchanged"

@@ -3421,10 +3421,15 @@ def check(
 
 
 def _item_text(value: object, field: str, limit: int) -> str:
-    """Return one single-line item field with ``|`` neutralized."""
+    """Return one single-line item field with ``|`` and ``<`` neutralized.
+
+    The ledger is stored as ``text/plain``, whose content is sniffed: a ``<``
+    would let a title such as ``Fix <script> loading`` turn it into HTML or a
+    feed, corrupting the baseline.
+    """
     if not isinstance(value, str):
         raise WorkspaceError(f"item {field} must be a string")
-    text = " ".join(value.split()).replace("|", "/")
+    text = " ".join(value.split()).replace("|", "/").replace("<", "&lt;")
     if not text or len(text) > limit or _ITEM_CONTROL_RE.search(text):
         raise WorkspaceError(f"item {field} is empty, too long, or invalid")
     return text
@@ -3446,7 +3451,14 @@ def _item_url(value: object) -> str | None:
         or _ITEM_CONTROL_RE.search(text)
     ):
         raise WorkspaceError("item url must be an absolute HTTP(S) URL")
-    return parts._replace(fragment="").geturl().replace("|", "%7C")
+    return (
+        parts
+        ._replace(fragment="")
+        .geturl()
+        .replace("|", "%7C")
+        .replace("<", "%3C")
+        .replace(">", "%3E")
+    )
 
 
 def _item_title_key(title: str) -> str:
