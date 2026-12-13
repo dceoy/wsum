@@ -3443,6 +3443,10 @@ def _item_url(value: object) -> str | None:
         raise WorkspaceError("item url must be a string within the size limit")
     text = value.strip()
     parts = urlsplit(text)
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise WorkspaceError("item url must be an absolute HTTP(S) URL") from exc
     if (
         parts.scheme.lower() not in {"http", "https"}
         or not parts.hostname

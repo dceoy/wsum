@@ -375,3 +375,9 @@ def test_items_markup_in_fields_round_trips(tmp_path: Path) -> None:
     assert "<" not in site.snapshot()
     assert "- Support &lt;p> in summaries | &lt;1> | " in site.snapshot()
     assert site.ingest(items)["action"] == "unchanged"
+
+
+def test_items_rejects_link_with_invalid_port(tmp_path: Path) -> None:
+    site = _Site(tmp_path)
+    with pytest.raises(WorkspaceError, match="item url"):
+        site.ingest([_item("Post", "https://news.example:99999/p")])
