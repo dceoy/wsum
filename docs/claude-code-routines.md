@@ -158,6 +158,16 @@ files, and records them with core `ingest`; newly added links come back as
   or `unchanged`.
 - Web fetch caches a URL for about 15 minutes, so a change made within that
   window is seen on a later run, not the current one.
+- Web fetch often answers from a stored copy and says when it was retrieved
+  (hours to 34 days old in a 49-target test). Item mode
+  (`ingest --fidelity items`, see the reference) asks Web fetch only for the
+  page's update entries as JSON, keeps a ledger of entries already seen, and
+  reviews only entries never seen before. In that test it gave 39 usable
+  baselines where verbatim mode gave 1; a second run found 30 unchanged, held
+  5 stale copies back as `stale_copy`, and raised 4 reviews caused by the
+  extraction listing or titling entries differently, which the agent
+  finalized as non-material. A copy older than `--max-copy-age-days`
+  (default 7) never reports `unchanged`.
 
 **Covered by tests, not yet run live:** the `--fidelity` gate, labelled link
 lists, the baseline registry (a lost snapshot fails closed instead of
