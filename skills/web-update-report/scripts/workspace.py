@@ -3442,8 +3442,8 @@ def _item_url(value: object) -> str | None:
     if not isinstance(value, str) or len(value) > _MAX_ITEM_URL_CHARS:
         raise WorkspaceError("item url must be a string within the size limit")
     text = value.strip()
-    parts = urlsplit(text)
     try:
+        parts = urlsplit(text)
         _ = parts.port
     except ValueError as exc:
         raise WorkspaceError("item url must be an absolute HTTP(S) URL") from exc

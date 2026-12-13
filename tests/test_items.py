@@ -377,7 +377,16 @@ def test_items_markup_in_fields_round_trips(tmp_path: Path) -> None:
     assert site.ingest(items)["action"] == "unchanged"
 
 
-def test_items_rejects_link_with_invalid_port(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://news.example:99999/p",
+        "http://[::1",
+        "http://[abc]/x",
+        "https://news.example](https://news.example/post",
+    ],
+)
+def test_items_rejects_malformed_link_authority(tmp_path: Path, url: str) -> None:
     site = _Site(tmp_path)
     with pytest.raises(WorkspaceError, match="item url"):
-        site.ingest([_item("Post", "https://news.example:99999/p")])
+        site.ingest([_item("Post", url)])
