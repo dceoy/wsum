@@ -2014,10 +2014,10 @@ class _DeadlineProbeSocket:
         self.timeout = value
         self.timeouts.append(value)
 
-    def recv(self, *_args: Any, **_kwargs: Any) -> bytes:  # ruff: ignore[any-type, no-self-use]
+    def recv(self, *_args: Any, **_kwargs: Any) -> bytes:  # ruff: ignore[any-type, unused-self]
         return b"data"
 
-    def recv_into(self, buffer: bytearray, *_args: Any, **_kwargs: Any) -> int:  # ruff: ignore[any-type, no-self-use]
+    def recv_into(self, buffer: bytearray, *_args: Any, **_kwargs: Any) -> int:  # ruff: ignore[any-type, unused-self]
         buffer[:4] = b"data"
         return 4
 
@@ -2224,9 +2224,9 @@ def test_connect_pinned_socket_closes_or_returns_socket(  # ruff: ignore[complex
         def connect(self, address: tuple[Any, ...]) -> None:
             self.address = address
             if failure == "connect":
-                raise OSError("connection refused")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+                raise OSError("connection refused")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
 
-        def getpeername(self) -> tuple[str, int]:  # ruff: ignore[no-self-use]
+        def getpeername(self) -> tuple[str, int]:  # ruff: ignore[unused-self]
             if failure == "peer":
                 return "93.184.216.35", 80
             return "93.184.216.34", 80
@@ -2285,14 +2285,14 @@ def test_connect_pinned_socket_formats_address_families(
         def settimeout(self, _timeout: float) -> None:
             pass
 
-        def connect(self, address: tuple[Any, ...]) -> None:  # ruff: ignore[no-self-use]
+        def connect(self, address: tuple[Any, ...]) -> None:  # ruff: ignore[unused-self]
             captured.append(address)
 
-        def getpeername(self) -> tuple[str, int]:  # ruff: ignore[no-self-use]
+        def getpeername(self) -> tuple[str, int]:  # ruff: ignore[unused-self]
             return family, 443
 
-        def close(self) -> None:  # ruff: ignore[no-self-use]
-            raise AssertionError("successful socket must remain open")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+        def close(self) -> None:  # ruff: ignore[unused-self]
+            raise AssertionError("successful socket must remain open")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
 
     monkeypatch.setattr(monitor, "_DeadlineSocket", FakeSocket)
     monitor._connect_pinned_socket(family, 443, deadline=monitor.monotonic() + 2)  # pyright: ignore[reportPrivateUsage]
@@ -2368,7 +2368,7 @@ def test_wrap_tls_rejects_unguarded_socket(monkeypatch: pytest.MonkeyPatch) -> N
         minimum_version: object = None
         sslsocket_class: object = None
 
-        def wrap_socket(self, *_args: Any, **_kwargs: Any) -> object:  # ruff: ignore[any-type, no-self-use]
+        def wrap_socket(self, *_args: Any, **_kwargs: Any) -> object:  # ruff: ignore[any-type, unused-self]
             return object()
 
     monkeypatch.setattr(monitor, "_DeadlineSSLSocket", Guarded)
@@ -2412,10 +2412,10 @@ def test_open_connection_handles_address_failures(
         calls.append(address)
         if error != "first-fails" or address == "one":
             if error == "timeout":
-                raise TimeoutError("late")  # ruff: ignore[raw-string-in-exception]
+                raise TimeoutError("late")  # ruff: ignore[string-literal-in-exception]
             if error == "monitor":
-                raise MonitorError("invalid")  # ruff: ignore[raw-string-in-exception]
-            raise OSError("down")  # ruff: ignore[raw-string-in-exception]
+                raise MonitorError("invalid")  # ruff: ignore[string-literal-in-exception]
+            raise OSError("down")  # ruff: ignore[string-literal-in-exception]
         sock = FakeSocket()
         created.append(sock)
         return sock
@@ -2515,7 +2515,7 @@ def test_read_response_supports_read_fallback_closed_response_and_deadline(
         def read(self, _size: int) -> bytes:
             return self.parts.pop(0)
 
-        def isclosed(self) -> bool:  # ruff: ignore[no-self-use]
+        def isclosed(self) -> bool:  # ruff: ignore[unused-self]
             return False
 
     class Transport:
@@ -2540,7 +2540,7 @@ def test_read_response_supports_read_fallback_closed_response_and_deadline(
     class Closed:
         @staticmethod
         def read(_size: int) -> bytes:
-            raise AssertionError("closed responses must not be read")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+            raise AssertionError("closed responses must not be read")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
 
         @staticmethod
         def isclosed() -> bool:
@@ -2729,7 +2729,7 @@ def test_pdf_page_annotations_validate_structure_and_count(
 
 def test_pdf_text_extraction_handles_visitor_and_returned_text_limits() -> None:
     class Page:
-        def extract_text(self, *, visitor_text: Any) -> str:  # ruff: ignore[any-type, no-self-use]
+        def extract_text(self, *, visitor_text: Any) -> str:  # ruff: ignore[any-type, unused-self]
             visitor_text("x" * 6)
             return ""
 
@@ -2779,7 +2779,7 @@ def test_snapshot_write_cleans_temporary_file_on_replace_error(
 
     def fail_replace(path: Path, target: Path) -> Path:
         if path.name.startswith(".snapshot.txt."):
-            raise OSError("cannot replace")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+            raise OSError("cannot replace")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
         return original_replace(path, target)
 
     monkeypatch.setattr(Path, "replace", fail_replace)
@@ -2835,7 +2835,7 @@ def test_resolver_pool_covers_started_capacity_and_wait_deadlines(
     pool._ensure_started()  # pyright: ignore[reportPrivateUsage]
 
     class FakeCapacity:
-        def acquire(self, *, timeout: float) -> bool:  # ruff: ignore[no-self-use]
+        def acquire(self, *, timeout: float) -> bool:  # ruff: ignore[unused-self]
             return timeout > 0
 
         def release(self) -> None:
@@ -2846,7 +2846,7 @@ def test_resolver_pool_covers_started_capacity_and_wait_deadlines(
             pass
 
     class FakeEvent:
-        def wait(self, _timeout: float) -> bool:  # ruff: ignore[no-self-use]
+        def wait(self, _timeout: float) -> bool:  # ruff: ignore[unused-self]
             return False
 
         def set(self) -> None:
@@ -2924,7 +2924,7 @@ def test_nested_url_rejects_invalid_host_property(
     class Parsed:
         @property
         def hostname(self) -> str:
-            raise ValueError("invalid host")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+            raise ValueError("invalid host")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
 
     monkeypatch.setattr(monitor, "urlsplit", lambda _value: Parsed())  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
     assert monitor._nested_url_has_credentials("value", depth=0)  # pyright: ignore[reportPrivateUsage]
@@ -2972,7 +2972,7 @@ def test_content_type_parser_wraps_header_value_error(
 ) -> None:
     class InvalidMessage:
         def __setitem__(self, _name: str, _value: str) -> None:
-            raise ValueError("bad header")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+            raise ValueError("bad header")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
 
     monkeypatch.setattr(monitor, "Message", InvalidMessage)
     with pytest.raises(MonitorError, match="content type is invalid"):
@@ -3067,7 +3067,7 @@ def test_open_connection_closes_socket_after_post_connect_errors(
 
         class BrokenConnection:
             def __init__(self, *_args: Any, **_kwargs: Any) -> None:  # ruff: ignore[any-type]
-                raise OSError("HTTP setup failed")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+                raise OSError("HTTP setup failed")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
 
         monkeypatch.setattr(monitor.http.client, "HTTPConnection", BrokenConnection)
         target = monitor._ResolvedTarget(  # pyright: ignore[reportPrivateUsage]
@@ -3086,8 +3086,8 @@ def test_open_response_closes_connection_when_request_fails(
         sock = None
         closed = False
 
-        def request(self, *_args: Any, **_kwargs: Any) -> None:  # ruff: ignore[any-type, no-self-use]
-            raise OSError("request failed")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+        def request(self, *_args: Any, **_kwargs: Any) -> None:  # ruff: ignore[any-type, unused-self]
+            raise OSError("request failed")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
 
         def close(self) -> None:
             self.closed = True
@@ -3270,7 +3270,7 @@ def test_feed_parser_rejects_non_string_parser_result(
         def feed(self, _value: str) -> None:
             pass
 
-        def close(self) -> object:  # ruff: ignore[no-self-use]
+        def close(self) -> object:  # ruff: ignore[unused-self]
             return object()
 
     monkeypatch.setattr(monitor.ET, "XMLParser", lambda **_kwargs: Parser())  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
@@ -3290,7 +3290,7 @@ def test_pdf_missing_dependency_errors_are_contextual(
 
     def fail_pypdf(name: str, *args: Any, **kwargs: Any) -> Any:  # ruff: ignore[any-type]
         if name == "pypdf":
-            raise ImportError("not installed")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+            raise ImportError("not installed")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", fail_pypdf)
@@ -3394,7 +3394,7 @@ def test_pdf_font_and_content_resource_shortcuts() -> None:
 
 def test_pdf_font_maps_are_deduplicated_and_bounded() -> None:
     class CMap:
-        def get_data(self) -> bytes:  # ruff: ignore[no-self-use]
+        def get_data(self) -> bytes:  # ruff: ignore[unused-self]
             return b"map"
 
     cmap = CMap()
@@ -3429,7 +3429,7 @@ def test_pdf_font_maps_are_deduplicated_and_bounded() -> None:
     )
 
     class InvalidCMap:
-        def get_data(self) -> object:  # ruff: ignore[no-self-use]
+        def get_data(self) -> object:  # ruff: ignore[unused-self]
             return "not bytes"
 
     with pytest.raises(MonitorError, match="font mappings"):
@@ -3574,7 +3574,7 @@ def test_snapshot_write_cleans_temporary_file_without_directory_fsync(
 
     def fail_replace(path: Path, target: Path) -> Path:
         if path.name.startswith(".snapshot.txt."):
-            raise OSError("replace failed")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+            raise OSError("replace failed")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
         return original_replace(path, target)
 
     monkeypatch.setattr(Path, "replace", fail_replace)
