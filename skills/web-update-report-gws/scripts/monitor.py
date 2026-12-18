@@ -2,7 +2,7 @@
 
 # MonitorError and TimeoutError messages are intentionally contextual at their
 # call sites so the CLI can report the failed operation precisely.
-# ruff: file-ignore[raise-vanilla-args]
+# ruff: file-ignore[raise-exception-with-message]
 
 from __future__ import annotations
 

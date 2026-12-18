@@ -2600,7 +2600,7 @@ def test_ensure_directory_wraps_filesystem_failures(  # ruff: ignore[complex-str
             return original_lstat(target)
 
         def fail_mkdir(_target: Path, *_args: Any, **_kwargs: Any) -> None:  # ruff: ignore[any-type]
-            raise OSError("mkdir failed")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+            raise OSError("mkdir failed")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
 
         monkeypatch.setattr(Path, "lstat", missing)
         monkeypatch.setattr(Path, "mkdir", fail_mkdir)
@@ -2614,7 +2614,7 @@ def test_ensure_directory_wraps_filesystem_failures(  # ruff: ignore[complex-str
                 calls += 1
                 if calls == 1:
                     raise FileNotFoundError
-                raise OSError("restat failed")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+                raise OSError("restat failed")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
             return original_lstat(target)
 
         monkeypatch.setattr(Path, "lstat", fail_restat)
@@ -2639,7 +2639,7 @@ def test_ensure_directory_wraps_filesystem_failures(  # ruff: ignore[complex-str
 
         def fail_lstat(target: Path) -> os.stat_result:
             if target == path:
-                raise PermissionError("cannot stat")  # ruff: ignore[raw-string-in-exception, raise-vanilla-args]
+                raise PermissionError("cannot stat")  # ruff: ignore[string-literal-in-exception, raise-exception-with-message]
             return original_lstat(target)
 
         monkeypatch.setattr(Path, "lstat", fail_lstat)
@@ -2980,7 +2980,7 @@ def test_optional_lstat_wraps_permission_error(
 
     def deny(path: Path) -> os.stat_result:
         if path == target:
-            raise PermissionError("denied")  # ruff: ignore[raw-string-in-exception]
+            raise PermissionError("denied")  # ruff: ignore[string-literal-in-exception]
         return original_lstat(path)
 
     monkeypatch.setattr(Path, "lstat", deny)
@@ -3340,7 +3340,7 @@ def test_optional_reads_wrap_non_missing_stat_errors(
 
     def fail(target: Path) -> os.stat_result:
         if target == path:
-            raise PermissionError("injected")  # ruff: ignore[raw-string-in-exception]
+            raise PermissionError("injected")  # ruff: ignore[string-literal-in-exception]
         return original_lstat(target)
 
     monkeypatch.setattr(Path, "lstat", fail)
@@ -4459,7 +4459,7 @@ def test_restore_transaction_file_wraps_restore_directory_fsync_error(
 
     def fail_pending(path_arg: Path) -> None:
         if path_arg == path.parent:
-            raise OSError("injected")  # ruff: ignore[raw-string-in-exception]
+            raise OSError("injected")  # ruff: ignore[string-literal-in-exception]
         original_fsync(path_arg)
 
     monkeypatch.setattr(workspace, "_fsync_directory", fail_pending)
@@ -4621,7 +4621,7 @@ def test_read_pending_wraps_state_file_lstat_error(
 
     def fail(value: Path) -> os.stat_result:
         if value == path:
-            raise PermissionError("injected")  # ruff: ignore[raw-string-in-exception]
+            raise PermissionError("injected")  # ruff: ignore[string-literal-in-exception]
         return original_lstat(value)
 
     monkeypatch.setattr(Path, "lstat", fail)

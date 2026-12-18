@@ -3721,7 +3721,7 @@ def _ingest_items(
     }
 
 
-def ingest_agent_fetch(  # ruff: ignore[too-many-arguments]
+def ingest_agent_fetch(  # ruff: ignore[too-many-parameters]
     workspace: str | Path,
     targets: str | Path,
     *,
