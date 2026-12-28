@@ -583,7 +583,7 @@ def restore(snapshot: Path, name: str, workspace: Path) -> dict[str, typing.Any]
             (stage / root).mkdir()
         for item in state["files"]:
             path = stage / item["path"]
-            # _check_item and _safe_path already rejected paths that leave the workspace.
+            # _check_item and _safe_path already rejected paths outside the workspace.
             # bearer:disable python_lang_path_traversal
             path.parent.mkdir(parents=True, exist_ok=True)
             # bearer:disable python_lang_path_traversal
