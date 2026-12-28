@@ -87,11 +87,17 @@ def _write_atomic(path: Path, content: bytes) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         except BaseException:
+            # This name comes from tempfile, next to the ledger the user names.
+            # bearer:disable python_lang_path_traversal
             temp.unlink(missing_ok=True)
             raise
     try:
+        # The destination is the ledger path the invoking user gives.
+        # bearer:disable python_lang_path_traversal
         temp.replace(path)
     finally:
+        # This name comes from tempfile.
+        # bearer:disable python_lang_path_traversal
         temp.unlink(missing_ok=True)
 
 
@@ -572,10 +578,15 @@ def restore(snapshot: Path, name: str, workspace: Path) -> dict[str, typing.Any]
     stage = Path(tempfile.mkdtemp(dir=workspace.parent, prefix=".tmp-restore-"))
     try:
         for root in ("output", "internal"):
+            # Fixed names inside a fresh mkdtemp folder.
+            # bearer:disable python_lang_path_traversal
             (stage / root).mkdir()
         for item in state["files"]:
             path = stage / item["path"]
+            # _check_item and _safe_path already rejected paths outside the workspace.
+            # bearer:disable python_lang_path_traversal
             path.parent.mkdir(parents=True, exist_ok=True)
+            # bearer:disable python_lang_path_traversal
             path.write_bytes(item["text"].encode("utf-8"))
             if "mtime_ns" in item:
                 stamp = item["mtime_ns"]
@@ -584,9 +595,13 @@ def restore(snapshot: Path, name: str, workspace: Path) -> dict[str, typing.Any]
                     raise GwsError("restored snapshot mtime precision mismatch")
         if workspace.exists() or workspace.is_symlink():
             raise GwsError("restore destination already exists")
+        # The invoking user names the workspace, which must not exist yet.
+        # bearer:disable python_lang_path_traversal
         stage.rename(workspace)
     finally:
         if stage.exists():
+            # Only the mkdtemp folder made above is removed.
+            # bearer:disable python_lang_path_traversal
             shutil.rmtree(stage)
     return {
         "generation": state["generation"],
@@ -708,9 +723,13 @@ def project_rows(
     try:
         _write_projection(temp, rows, index)
         targets = _load_core_targets(temp, core_skill)
+        # The invoking user names the targets file.
+        # bearer:disable python_lang_path_traversal
         temp.replace(destination)
         return len(targets)
     finally:
+        # This name comes from tempfile.
+        # bearer:disable python_lang_path_traversal
         temp.unlink(missing_ok=True)
 
 
@@ -806,9 +825,13 @@ def project_csv(
         os.fsync(stream.fileno())
     try:
         targets = _load_core_targets(temp, core_skill)
+        # The invoking user names the targets file.
+        # bearer:disable python_lang_path_traversal
         temp.replace(destination)
         return len(targets)
     finally:
+        # This name comes from tempfile.
+        # bearer:disable python_lang_path_traversal
         temp.unlink(missing_ok=True)
 
 

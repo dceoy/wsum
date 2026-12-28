@@ -1,0 +1,9 @@
+# These four files exceed the 30 seconds Bearer allows per file, and that limit
+# cannot be raised. One file at a time keeps the other scripts within it.
+scan:
+  parallel: 1
+  skip-path:
+    - skills/web-update-report/scripts/monitor.py
+    - skills/web-update-report/scripts/workspace.py
+    - skills/web-update-report-gws/scripts/monitor.py
+    - skills/web-update-report-gws/scripts/workspace.py
