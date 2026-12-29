@@ -20,7 +20,7 @@ defaults:
     working-directory: .
 jobs:
   markdown-lint:
-    uses: dceoy/gha-for-devops/.github/workflows/markdown-lint.yml@b7aa6e193a9e8f7661ca480b42a72466cebe94c3  # v2.6.0
+    uses: dceoy/gha-for-devops/.github/workflows/markdown-lint.yml@5d6476a56801bf783d4d55ebdca1e45118b5ef46  # v2.7.1
     with:
       search-path: .
   python-lint-and-scan:
@@ -28,14 +28,14 @@ jobs:
       contents: read
       pull-requests: write
       security-events: write
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-lint-and-scan.yml@b7aa6e193a9e8f7661ca480b42a72466cebe94c3  # v2.6.0
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-lint-and-scan.yml@5d6476a56801bf783d4d55ebdca1e45118b5ef46  # v2.7.1
     with:
       package-path: .
       runs-on: ubuntu-slim
   python-test:
     permissions:
       contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@b7aa6e193a9e8f7661ca480b42a72466cebe94c3  # v2.6.0
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@5d6476a56801bf783d4d55ebdca1e45118b5ef46  # v2.7.1
     with:
       package-path: .
       runs-on: ubuntu-slim
@@ -45,7 +45,7 @@ jobs:
     needs:
       - python-lint-and-scan
       - python-test
-    uses: dceoy/gha-for-devops/.github/workflows/dependabot-auto-merge.yml@b7aa6e193a9e8f7661ca480b42a72466cebe94c3  # v2.6.0
+    uses: dceoy/gha-for-devops/.github/workflows/dependabot-auto-merge.yml@5d6476a56801bf783d4d55ebdca1e45118b5ef46  # v2.7.1
     permissions:
       contents: write
       pull-requests: write
