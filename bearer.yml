@@ -1,7 +1,6 @@
-# These four files exceed the 30 seconds Bearer allows per file, and that limit
-# cannot be raised. One file at a time keeps the other scripts within it.
+# Bearer 2.1.3 gives up on monitor.py after 30 seconds, a limit that cannot be
+# raised, and aborts on workspace.py with "query returned more than one result".
 scan:
-  parallel: 1
   skip-path:
     - skills/web-update-report/scripts/monitor.py
     - skills/web-update-report/scripts/workspace.py
